@@ -14,19 +14,21 @@ namespace rt {
 
 namespace {
 
-// CST_FORCE_AVX512=1 selects the wide AVX-512 kernels even though they are not
-// the default: measured on the reference machine (Ryzen 7 9800X3D, MSVC 14.51)
-// the AVX-512 instantiation of this kernel is 2-3x slower than the AVX2+FMA
-// one.  MSVC's register allocator splits 512-bit live ranges and rebuilds them
-// through the stack around nearly every operation, while the hardware itself is
-// not the limit (zmm div/sqrt run at full rate here).  The AVX2 kernels are
-// therefore the default even on CPUs with AVX-512; this switch keeps the wide
-// path reachable for experiments and for the bit-for-bit cross-check in
-// tools/verify_rt.cpp.
-bool force_avx512() {
+// Analytic 2D-tiled SIMD ray tracer used by the FP32 / FP64 Ray-Trace
+// benchmarks.  With deferred sphere material gather, disc < 0 early-out before
+// vsqrt, and active-lane bounce propagation in raytrace_kernel.h, the /arch:AVX512
+// kernels (4x4 F16, 4x2 D8) avoid ZMM register spilling and are enabled by
+// default on AVX-512F/DQ CPUs (matching AIDA64's auto-selected Base512_AVX512F).
+// Set CST_NO_AVX512=1 or CST_FORCE_AVX2=1 to force the AVX2+FMA3 fallback.
+bool disable_avx512() {
     static const bool v = [] {
-        const char* s = std::getenv("CST_FORCE_AVX512");
-        return s != nullptr && s[0] != '0';
+        const char* a = std::getenv("CST_NO_AVX512");
+        if (a != nullptr && a[0] != '\0' && a[0] != '0') return true;
+        const char* b = std::getenv("CST_FORCE_AVX2");
+        if (b != nullptr && b[0] != '\0' && b[0] != '0') return true;
+        const char* c = std::getenv("CST_FORCE_AVX512");
+        if (c != nullptr && c[0] == '0') return true;
+        return false;
     }();
     return v;
 }
@@ -51,7 +53,7 @@ void add_sphere(Scene& s, double x, double y, double z, double r,
 
 bool avx512_selected() {
     static const bool v = [] {
-        return cpu_info().has_avx512dq && force_avx512();
+        return cpu_info().has_avx512f && cpu_info().has_avx512dq && !disable_avx512();
     }();
     return v;
 }

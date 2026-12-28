@@ -1,4 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  selftest_memory: standalone self-consistency test for the four memory kernels.
+
+  It links bench_memory (which pulls in cst_core and the /arch:AVX512 kernel
+  translation unit) instead of recompiling bench_memory.cpp, common.cpp and
+  mem_kernels_avx512.cpp, so the code under test is byte-for-byte the code the
+  benchmark runs.
+
+    selftest_memory.exe   exit code 0 = every check passed
+-->
 <Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|x64">
@@ -33,20 +43,18 @@
   </PropertyGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <Import Project="CppSettings.props" />
-  <ItemGroup>
-    <ClCompile Include="..\src\selftest_memory.cpp" />
-    <ClCompile Include="..\src\bench_memory.cpp" />
-    <ClCompile Include="..\src\common.cpp" />
-    <ClCompile Include="..\src\mem_kernels_avx512.cpp">
-      <EnableEnhancedInstructionSet>AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
     </ClCompile>
+  </ItemDefinitionGroup>
+  <ItemGroup Label="Libraries">
+    <ProjectReference Include="bench_memory.vcxproj">
+      <Project>{7C3F2A18-5B44-4E0A-9D21-3B6F5A8C000B}</Project>
+    </ProjectReference>
   </ItemGroup>
   <ItemGroup>
-    <ClInclude Include="..\src\cst.h" />
-    <ClInclude Include="..\src\common.h" />
-    <ClInclude Include="..\src\simd.h" />
-    <ClInclude Include="..\src\bench_memory.h" />
-    <ClInclude Include="..\src\mem_kernels.h" />
+    <ClCompile Include="..\src\selftest_memory.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
 </Project>

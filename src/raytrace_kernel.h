@@ -1,49 +1,76 @@
-// Internal ray-tracer core: vector traits and the templated kernel.
+// Internal ray-tracer core: vector traits and the 2D-tiled templated kernel.
 //
-// One tracer drives four hardware widths - 4x double and 8x float on AVX2, and
-// 8x double / 16x float on AVX-512 - through a small trait layer.  The kernel
-// mirrors the structure of AIDA64's JIT ray-trace code dump:
+// One tracer drives four hardware widths - 2x2 double (D4) and 4x2 float (F8)
+// on AVX2+FMA3, and 4x2 double (D8) / 4x4 float (F16) on AVX-512 - through a
+// small trait layer.  The kernel mirrors the structure of AIDA64's compiled
+// Base512_AVX512F ray-trace kernel (CodeDump_RayTrace_X64_01070.bin):
 //
-//   * every ray sweeps all spheres for the nearest hit inside a [near, 1]
-//     parameter window (a segment test, so shadow rays can share the maths);
-//   * each white point light gets a shadow ray that repeats the sweep;
-//   * shading is Lambert diffuse plus a real pow() Phong highlight;
+//   * primary rays are grouped into coherent 2D pixel tiles (4x4 for F16,
+//     4x2 for F8/D8, 2x2 for D4) directly into the destination framebuffer;
+//   * active ray masks propagate through nearest(), occluded() and recursive
+//     trace() bounces so missed/inactive lanes never execute phantom bounces;
+//   * sphere sweeps check any(disc >= 0) before calling vsqrt, track only
+//     (tbest, hit_idx) inside the hot loop to keep all live vectors in hardware
+//     registers without ZMM stack spills, exit immediately on sky misses, and
+//     gather winning sphere material fields once after the sweep;
+//   * each white point light gets an early-exiting shadow ray;
+//   * shading is Lambert diffuse plus a vectorised pow() Phong highlight;
 //   * one reflected ray per bounce, recursively weighted by the mirror term,
 //     until the depth budget runs out.
-//
-// Trait note: D4/F8 use all-ones-lane vector masks (their natural comparison
-// output), while the AVX-512 types carry real mask registers.
 #pragma once
 
 #include "raytrace.h"
 #include "simd.h"
 
+#include <intrin.h>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 
 namespace cst {
 namespace rt {
 namespace detail {
+
+inline int ctz64(uint64_t m) {
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, m);
+    return static_cast<int>(idx);
+}
 
 // ---------------------------------------------------------------------------
 // Hardware traits
 // ---------------------------------------------------------------------------
 template <typename V> struct VT;
 
-// ---- 4 x double (AVX2) ----------------------------------------------------
+// ---- 4 x double (AVX2, 2x2 tile) ------------------------------------------
 template <> struct VT<simd::D4> {
     using scalar = double;
     using V = simd::D4;
     using M = simd::D4;
+    using I = __m256i;
     static constexpr int lanes = 4;
+    static constexpr int tile_w = 2;
+    static constexpr int tile_h = 2;
 
     static V set1(scalar s) { return V(s); }
     static V zero() { return V::zero(); }
     static M mask_full() { return M(_mm256_castsi256_pd(_mm256_set1_epi64x(-1))); }
     static M mask_zero() { return V::zero(); }
+    static M mask_from_bits(unsigned bits) {
+        const __m256i b = _mm256_set1_epi64x(static_cast<int64_t>(bits));
+        const __m256i bit = _mm256_set_epi64x(8, 4, 2, 1);
+        return M(_mm256_castsi256_pd(_mm256_cmpeq_epi64(_mm256_and_si256(b, bit), bit)));
+    }
     static V load(const scalar* p) { return V::load(p); }
     static void store(scalar* p, V a) { a.store(p); }
+
+    static I set1_idx(int i) { return _mm256_set1_epi64x(i); }
+    static I select_idx(M m, I a, I b) {
+        return _mm256_castpd_si256(
+            _mm256_blendv_pd(_mm256_castsi256_pd(b), _mm256_castsi256_pd(a), m.v));
+    }
+    static M eq_idx(I a, int i) {
+        return M(_mm256_castsi256_pd(_mm256_cmpeq_epi64(a, _mm256_set1_epi64x(i))));
+    }
 
     static V add(V a, V b) { return simd::add(a, b); }
     static V sub(V a, V b) { return simd::sub(a, b); }
@@ -69,19 +96,36 @@ template <> struct VT<simd::D4> {
     static bool all(M m) { return _mm256_movemask_pd(m.v) == 0xF; }
 };
 
-// ---- 8 x float (AVX2) -----------------------------------------------------
+// ---- 8 x float (AVX2, 4x2 tile) -------------------------------------------
 template <> struct VT<simd::F8> {
     using scalar = float;
     using V = simd::F8;
     using M = simd::F8;
+    using I = __m256i;
     static constexpr int lanes = 8;
+    static constexpr int tile_w = 4;
+    static constexpr int tile_h = 2;
 
     static V set1(scalar s) { return V(s); }
     static V zero() { return V::zero(); }
     static M mask_full() { return M(_mm256_castsi256_ps(_mm256_set1_epi32(-1))); }
     static M mask_zero() { return V::zero(); }
+    static M mask_from_bits(unsigned bits) {
+        const __m256i b = _mm256_set1_epi32(static_cast<int>(bits));
+        const __m256i bit = _mm256_set_epi32(128, 64, 32, 16, 8, 4, 2, 1);
+        return M(_mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(b, bit), bit)));
+    }
     static V load(const scalar* p) { return V::load(p); }
     static void store(scalar* p, V a) { a.store(p); }
+
+    static I set1_idx(int i) { return _mm256_set1_epi32(i); }
+    static I select_idx(M m, I a, I b) {
+        return _mm256_castps_si256(
+            _mm256_blendv_ps(_mm256_castsi256_ps(b), _mm256_castsi256_ps(a), m.v));
+    }
+    static M eq_idx(I a, int i) {
+        return M(_mm256_castsi256_ps(_mm256_cmpeq_epi32(a, _mm256_set1_epi32(i))));
+    }
 
     static V add(V a, V b) { return simd::add(a, b); }
     static V sub(V a, V b) { return simd::sub(a, b); }
@@ -107,19 +151,27 @@ template <> struct VT<simd::F8> {
     static bool all(M m) { return _mm256_movemask_ps(m.v) == 0xFF; }
 };
 
-// ---- 16 x float (AVX-512F) ------------------------------------------------
+// ---- 16 x float (AVX-512F, 4x4 tile) --------------------------------------
 template <> struct VT<simd::F16> {
     using scalar = float;
     using V = simd::F16;
     using M = __mmask16;
+    using I = __m512i;
     static constexpr int lanes = 16;
+    static constexpr int tile_w = 4;
+    static constexpr int tile_h = 4;
 
     static V set1(scalar s) { return V(s); }
     static V zero() { return V::zero(); }
-    static M mask_full() { return static_cast<M>(0xFFFF); }
+    static M mask_full() { return static_cast<M>(0xFFFFu); }
     static M mask_zero() { return static_cast<M>(0); }
+    static M mask_from_bits(unsigned bits) { return static_cast<M>(bits & 0xFFFFu); }
     static V load(const scalar* p) { return V::load(p); }
     static void store(scalar* p, V a) { a.store(p); }
+
+    static I set1_idx(int i) { return _mm512_set1_epi32(i); }
+    static I select_idx(M m, I a, I b) { return _mm512_mask_blend_epi32(m, b, a); }
+    static M eq_idx(I a, int i) { return _mm512_cmpeq_epi32_mask(a, _mm512_set1_epi32(i)); }
 
     static V add(V a, V b) { return simd::add(a, b); }
     static V sub(V a, V b) { return simd::sub(a, b); }
@@ -142,22 +194,30 @@ template <> struct VT<simd::F16> {
     static M andnot(M a, M b) { return static_cast<M>((~a) & b); }
     static V select(M m, V a, V b) { return V(_mm512_mask_blend_ps(m, b.v, a.v)); }
     static bool any(M m) { return m != 0; }
-    static bool all(M m) { return m == 0xFFFF; }
+    static bool all(M m) { return m == 0xFFFFu; }
 };
 
-// ---- 8 x double (AVX-512F/DQ) ---------------------------------------------
+// ---- 8 x double (AVX-512F/DQ, 4x2 tile) -----------------------------------
 template <> struct VT<simd::D8> {
     using scalar = double;
     using V = simd::D8;
     using M = __mmask8;
+    using I = __m512i;
     static constexpr int lanes = 8;
+    static constexpr int tile_w = 4;
+    static constexpr int tile_h = 2;
 
     static V set1(scalar s) { return V(s); }
     static V zero() { return V::zero(); }
-    static M mask_full() { return static_cast<M>(0xFF); }
+    static M mask_full() { return static_cast<M>(0xFFu); }
     static M mask_zero() { return static_cast<M>(0); }
+    static M mask_from_bits(unsigned bits) { return static_cast<M>(bits & 0xFFu); }
     static V load(const scalar* p) { return V::load(p); }
     static void store(scalar* p, V a) { a.store(p); }
+
+    static I set1_idx(int i) { return _mm512_set1_epi64(i); }
+    static I select_idx(M m, I a, I b) { return _mm512_mask_blend_epi64(m, b, a); }
+    static M eq_idx(I a, int i) { return _mm512_cmpeq_epi64_mask(a, _mm512_set1_epi64(i)); }
 
     static V add(V a, V b) { return simd::add(a, b); }
     static V sub(V a, V b) { return simd::sub(a, b); }
@@ -180,15 +240,11 @@ template <> struct VT<simd::D8> {
     static M andnot(M a, M b) { return static_cast<M>((~a) & b); }
     static V select(M m, V a, V b) { return V(_mm512_mask_blend_pd(m, b.v, a.v)); }
     static bool any(M m) { return m != 0; }
-    static bool all(M m) { return m == 0xFF; }
+    static bool all(M m) { return m == 0xFFu; }
 };
 
 // ---------------------------------------------------------------------------
-// Scene fields narrowed to the kernel's scalar type once per frame.
-//
-// Without this the sweeps pay a double -> float conversion plus a broadcast per
-// sphere field, per sphere, per sweep; after packing every gather is a single
-// broadcast load.
+// Scene fields narrowed to the kernel's scalar type once per call.
 // ---------------------------------------------------------------------------
 template <typename S> struct PackedScene {
     static constexpr int kMaxSpheres = 64;
@@ -226,16 +282,18 @@ template <typename S> struct PackedScene {
 };
 
 // ---------------------------------------------------------------------------
-// The tracer
+// The 2D-tiled tracer
 // ---------------------------------------------------------------------------
 template <typename V> struct Tracer {
     using T = VT<V>;
     using S = typename T::scalar;
     using M = typename T::M;
+    using I = typename T::I;
     static constexpr int L = T::lanes;
+    static constexpr int TW = T::tile_w;
+    static constexpr int TH = T::tile_h;
+    static_assert(TW * TH == L, "2D tile area must equal SIMD vector width");
 
-    // Nearest accepted hit for a batch of rays: surface point, unit normal,
-    // unit reflection direction and the material of the sphere that was hit.
     struct Hit {
         V px, py, pz;                  // surface point
         V nx, ny, nz;                  // unit normal
@@ -243,64 +301,100 @@ template <typename V> struct Tracer {
         V alb_r, alb_g, alb_b;         // albedo
         V shin;                        // Phong exponent
         V refl;                        // mirror weight (0 where nothing was hit)
-        M mask;                        // lanes that hit something
+        M mask;                        // active lanes that hit something
     };
 
-    // Brute-force nearest-hit sweep.  a4 = 4*(D.D) and inv2a = 1/(2*(D.D)) are
-    // shared by every sphere, and the [near_clip, 1] window rejects both
-    // self-intersections and anything behind the segment.
-    static Hit nearest(const PackedScene<S>& ps, V ox, V oy, V oz, V dx, V dy, V dz,
+    // Brute-force nearest-hit sweep with early disc<0 skip before sqrt and
+    // deferred sphere material gather (matching AIDA64 0x8d9..0x8e4 & 0x3bc..0x490).
+    static Hit nearest(const PackedScene<S>& ps, M active,
+                       V ox, V oy, V oz, V dx, V dy, V dz,
                        V a4, V inv2a) {
         const V zero = T::zero();
         const V one = T::set1(static_cast<S>(1));
         const V near_c = T::set1(ps.near_clip);
         V tbest = T::set1(static_cast<S>(1e30));
-        V px = zero, py = zero, pz = zero;
-        V nx = zero, ny = zero, nz = zero;
-        V ar = zero, ag = zero, ab = zero, sh = zero, rf = zero;
-        V invr_hit = zero;
+        I hit_idx = T::set1_idx(-1);
         M hit = T::mask_zero();
+        uint64_t touched = 0;
 
         for (int i = 0; i < ps.count; ++i) {
             const V ocx = T::sub(ox, T::set1(ps.cx[i]));
             const V ocy = T::sub(oy, T::set1(ps.cy[i]));
             const V ocz = T::sub(oz, T::set1(ps.cz[i]));
             const V r2 = T::set1(ps.r2[i]);
-            const V b = T::madd(ocx, dx, T::madd(ocy, dy, T::mul(ocz, dz)));   // oc . D
+            const V b = T::madd(ocx, dx, T::madd(ocy, dy, T::mul(ocz, dz)));
             const V bb = T::add(b, b);
             const V c = T::sub(T::madd(ocx, ocx, T::madd(ocy, ocy, T::mul(ocz, ocz))), r2);
-            const V disc = T::msub(bb, bb, T::mul(a4, c));                      // (2b)^2 - 4ac
-            const M ok = T::ge(disc, zero);
+            const V disc = T::msub(bb, bb, T::mul(a4, c));
+            const M ok = T::and_(active, T::ge(disc, zero));
+            if (!T::any(ok)) continue;   // skip vsqrt when every active ray missed
+
             const V sq = T::sqrtv(T::maxv(disc, zero));
             const V tm = T::mul(T::sub(zero, T::add(bb, sq)), inv2a);
             const V tp = T::mul(T::sub(sq, bb), inv2a);
             const M beyond = T::and_(T::gt(tm, one), T::gt(tp, one));
             const M before = T::and_(T::lt(tm, near_c), T::lt(tp, near_c));
             const M win = T::andnot(T::or_(beyond, before), ok);
-            // Pick the nearest root in front of the segment start.
+            if (!T::any(win)) continue;
+
             const V ca = T::select(T::lt(tp, near_c), tm, tp);
             const V cb = T::select(T::lt(tm, near_c), tp, tm);
             const V th = T::minv(ca, cb);
             const M take = T::and_(win, T::lt(th, tbest));
+            if (!T::any(take)) continue;
+
             tbest = T::select(take, th, tbest);
-            px = T::select(take, T::madd(th, dx, ox), px);
-            py = T::select(take, T::madd(th, dy, oy), py);
-            pz = T::select(take, T::madd(th, dz, oz), pz);
-            nx = T::select(take, T::madd(th, dx, ocx), nx);   // raw P - C
-            ny = T::select(take, T::madd(th, dy, ocy), ny);
-            nz = T::select(take, T::madd(th, dz, ocz), nz);
-            ar = T::select(take, T::set1(ps.alb_r[i]), ar);
-            ag = T::select(take, T::set1(ps.alb_g[i]), ag);
-            ab = T::select(take, T::set1(ps.alb_b[i]), ab);
-            sh = T::select(take, T::set1(ps.shin[i]), sh);
-            rf = T::select(take, T::set1(ps.refl[i]), rf);
-            invr_hit = T::select(take, T::set1(ps.invr[i]), invr_hit);
+            hit_idx = T::select_idx(take, T::set1_idx(i), hit_idx);
             hit = T::or_(hit, take);
+            touched |= (1ull << i);
         }
 
-        nx = T::mul(nx, invr_hit);
-        ny = T::mul(ny, invr_hit);
-        nz = T::mul(nz, invr_hit);
+        Hit h;
+        h.mask = hit;
+        if (!T::any(hit)) return h;    // sky miss: skip material gather + N/R div+sqrt
+
+        // Coherent 2D tiles almost always hit a single sphere (touched has 1 bit
+        // set -> pure broadcast, zero blends); silhouette tiles blend only the
+        // 2..3 spheres actually touched.
+        const int first = ctz64(touched);
+        touched &= (touched - 1);
+        V cx_h = T::set1(ps.cx[first]);
+        V cy_h = T::set1(ps.cy[first]);
+        V cz_h = T::set1(ps.cz[first]);
+        V invr_h = T::set1(ps.invr[first]);
+        V ar = T::set1(ps.alb_r[first]);
+        V ag = T::set1(ps.alb_g[first]);
+        V ab = T::set1(ps.alb_b[first]);
+        V sh = T::set1(ps.shin[first]);
+        V rf = T::set1(ps.refl[first]);
+
+        while (touched != 0) {
+            const int i = ctz64(touched);
+            touched &= (touched - 1);
+            const M m = T::eq_idx(hit_idx, i);
+            cx_h = T::select(m, T::set1(ps.cx[i]), cx_h);
+            cy_h = T::select(m, T::set1(ps.cy[i]), cy_h);
+            cz_h = T::select(m, T::set1(ps.cz[i]), cz_h);
+            invr_h = T::select(m, T::set1(ps.invr[i]), invr_h);
+            ar = T::select(m, T::set1(ps.alb_r[i]), ar);
+            ag = T::select(m, T::set1(ps.alb_g[i]), ag);
+            ab = T::select(m, T::set1(ps.alb_b[i]), ab);
+            sh = T::select(m, T::set1(ps.shin[i]), sh);
+            rf = T::select(m, T::set1(ps.refl[i]), rf);
+        }
+
+        const V px = T::select(hit, T::madd(tbest, dx, ox), zero);
+        const V py = T::select(hit, T::madd(tbest, dy, oy), zero);
+        const V pz = T::select(hit, T::madd(tbest, dz, oz), zero);
+
+        const V ocx = T::sub(ox, cx_h);
+        const V ocy = T::sub(oy, cy_h);
+        const V ocz = T::sub(oz, cz_h);
+        const V invr_m = T::select(hit, invr_h, zero);
+        const V nx = T::mul(T::select(hit, T::madd(tbest, dx, ocx), zero), invr_m);
+        const V ny = T::mul(T::select(hit, T::madd(tbest, dy, ocy), zero), invr_m);
+        const V nz = T::mul(T::select(hit, T::madd(tbest, dz, ocz), zero), invr_m);
+
         // Reflection direction: D - 2 (N.D) N, normalised.
         const V dn = T::madd(dx, nx, T::madd(dy, ny, T::mul(dz, nz)));
         const V two_dn = T::add(dn, dn);
@@ -315,23 +409,27 @@ template <typename V> struct Tracer {
         ry = T::mul(ry, rinv);
         rz = T::mul(rz, rinv);
 
-        Hit h;
         h.px = px; h.py = py; h.pz = pz;
         h.nx = nx; h.ny = ny; h.nz = nz;
         h.rx = rx; h.ry = ry; h.rz = rz;
-        h.alb_r = ar; h.alb_g = ag; h.alb_b = ab;
-        h.shin = sh; h.refl = rf; h.mask = hit;
+        h.alb_r = T::select(hit, ar, zero);
+        h.alb_g = T::select(hit, ag, zero);
+        h.alb_b = T::select(hit, ab, zero);
+        h.shin = T::select(hit, sh, zero);
+        h.refl = T::select(hit, rf, zero);
         return h;
     }
 
-    // Any-hit sweep for shadow rays: identical quadratic per sphere, but only
-    // the blocked mask comes back.  Stops early once every lane is blocked.
-    static M occluded(const PackedScene<S>& ps, V ox, V oy, V oz, V dx, V dy, V dz,
-                      V a4, V inv2a) {
+    // Shadow-ray sweep: returns the subset of `active` lanes that remain
+    // unoccluded (visible to the point light).  Exits as soon as all active
+    // lanes are blocked and skips vsqrt whenever disc < 0 across unoccluded rays.
+    static M visible_to_light(const PackedScene<S>& ps, M active,
+                              V ox, V oy, V oz, V dx, V dy, V dz,
+                              V a4, V inv2a) {
         const V zero = T::zero();
         const V one = T::set1(static_cast<S>(1));
         const V near_c = T::set1(ps.near_clip);
-        M occ = T::mask_zero();
+        M unocc = active;
         for (int i = 0; i < ps.count; ++i) {
             const V ocx = T::sub(ox, T::set1(ps.cx[i]));
             const V ocy = T::sub(oy, T::set1(ps.cy[i]));
@@ -341,37 +439,38 @@ template <typename V> struct Tracer {
             const V bb = T::add(b, b);
             const V c = T::sub(T::madd(ocx, ocx, T::madd(ocy, ocy, T::mul(ocz, ocz))), r2);
             const V disc = T::msub(bb, bb, T::mul(a4, c));
-            const M ok = T::ge(disc, zero);
+            const M ok = T::and_(unocc, T::ge(disc, zero));
+            if (!T::any(ok)) continue;
+
             const V sq = T::sqrtv(T::maxv(disc, zero));
             const V tm = T::mul(T::sub(zero, T::add(bb, sq)), inv2a);
             const V tp = T::mul(T::sub(sq, bb), inv2a);
             const M beyond = T::and_(T::gt(tm, one), T::gt(tp, one));
             const M before = T::and_(T::lt(tm, near_c), T::lt(tp, near_c));
-            occ = T::or_(occ, T::andnot(T::or_(beyond, before), ok));
-            if (T::all(occ)) break;
+            const M blocked = T::andnot(T::or_(beyond, before), ok);
+            unocc = T::andnot(blocked, unocc);
+            if (!T::any(unocc)) break;
         }
-        return occ;
+        return unocc;
     }
 
-    // Recursive radiance estimate for the batch; black once depth runs out.
-    static void trace(const PackedScene<S>& ps, int max_depth,
+    // Recursive radiance estimate for the active rays in the 2D tile.
+    static void trace(const PackedScene<S>& ps, int max_depth, M active,
                       V ox, V oy, V oz, V dx, V dy, V dz, int depth,
                       V& cr, V& cg, V& cb) {
         const V zero = T::zero();
-        if (depth >= max_depth) {
-            cr = zero; cg = zero; cb = zero;
-            return;
-        }
+        cr = zero; cg = zero; cb = zero;
+        if (depth >= max_depth || !T::any(active)) return;
+
         const V one = T::set1(static_cast<S>(1));
         const V tiny = T::set1(static_cast<S>(1e-30));
         const V a = T::madd(dx, dx, T::madd(dy, dy, T::mul(dz, dz)));
         const V a2 = T::add(a, a);
         const V a4 = T::add(a2, a2);
-        const V inv2a = T::div(one, a2);
-        const Hit h = nearest(ps, ox, oy, oz, dx, dy, dz, a4, inv2a);
+        const V inv2a = T::select(active, T::div(one, T::select(active, a2, one)), zero);
+        const Hit h = nearest(ps, active, ox, oy, oz, dx, dy, dz, a4, inv2a);
 
-        cr = zero; cg = zero; cb = zero;
-        if (!T::any(h.mask)) return;   // whole batch missed: no shading work
+        if (!T::any(h.mask)) return;
         for (int li = 0; li < ps.light_count; ++li) {
             const V lx = T::sub(T::set1(ps.lx[li]), h.px);
             const V ly = T::sub(T::set1(ps.ly[li]), h.py);
@@ -379,9 +478,8 @@ template <typename V> struct Tracer {
             const V la = T::madd(lx, lx, T::madd(ly, ly, T::mul(lz, lz)));
             const V la2 = T::add(la, la);
             const V la4 = T::add(la2, la2);
-            const V linv2a = T::div(one, la2);
-            const M occ = occluded(ps, h.px, h.py, h.pz, lx, ly, lz, la4, linv2a);
-            const M vis = T::and_(h.mask, T::andnot(occ, T::mask_full()));
+            const V linv2a = T::select(h.mask, T::div(one, T::select(h.mask, la2, one)), zero);
+            const M vis = visible_to_light(ps, h.mask, h.px, h.py, h.pz, lx, ly, lz, la4, linv2a);
             if (!T::any(vis)) continue;
             const V linv = T::select(T::gt(la, tiny),
                                      T::div(one, T::sqrtv(T::maxv(la, tiny))), zero);
@@ -391,29 +489,27 @@ template <typename V> struct Tracer {
             const V diff = T::maxv(T::madd(ux, h.nx, T::madd(uy, h.ny, T::mul(uz, h.nz))), zero);
             const V sdot = T::maxv(T::madd(ux, h.rx, T::madd(uy, h.ry, T::mul(uz, h.rz))), zero);
             const V spec = T::powv(sdot, h.shin);
-            // Accumulate this light's contribution where the surface is lit
-            // and the shadow ray reached the light.
             cr = T::add(cr, T::select(vis, T::add(T::mul(h.alb_r, diff), spec), zero));
             cg = T::add(cg, T::select(vis, T::add(T::mul(h.alb_g, diff), spec), zero));
             cb = T::add(cb, T::select(vis, T::add(T::mul(h.alb_b, diff), spec), zero));
         }
 
-        // One reflection ray per bounce, weighted by the surface mirror term.
-        const M refl = T::gt(h.refl, zero);
+        // One reflection ray per bounce, propagating only lanes with refl > 0.
+        const M refl = T::and_(h.mask, T::gt(h.refl, zero));
         if (T::any(refl)) {
             const V k = T::set1(static_cast<S>(1000));
             V sr, sg, sb;
-            trace(ps, max_depth, h.px, h.py, h.pz,
+            trace(ps, max_depth, refl, h.px, h.py, h.pz,
                   T::mul(h.rx, k), T::mul(h.ry, k), T::mul(h.rz, k),
                   depth + 1, sr, sg, sb);
-            cr = T::madd(h.refl, sr, cr);
-            cg = T::madd(h.refl, sg, cg);
-            cb = T::madd(h.refl, sb, cb);
+            cr = T::select(refl, T::madd(h.refl, sr, cr), cr);
+            cg = T::select(refl, T::madd(h.refl, sg, cg), cg);
+            cb = T::select(refl, T::madd(h.refl, sb, cb), cb);
         }
     }
 
-    // Batch scanline driver: builds primary rays, traces them and writes the
-    // clamped, averaged colour back into the interleaved frame buffer.
+    // 2D-tiled scanline driver: traces TW x TH tiles directly into `buf` with
+    // zero heap allocations.  Handles partial edge/single-row calls cleanly.
     static void trace_lines(const Scene& sc, const Config& cfg, S* buf, int W, int H,
                             int y0, int y1, S jitter, uint64_t& rays_out) {
         const int depth_limit = cfg.depth < 1 ? 1 : cfg.depth;
@@ -426,7 +522,8 @@ template <typename V> struct Tracer {
         const V ndcy = T::set1(static_cast<S>(sc.ndc_y));
         const V vone = T::set1(static_cast<S>(1));
         const V vzero = T::zero();
-        // D = eye + focal*fwd + sx*ray_scale*right + sy*ray_scale*up
+        const V invs = T::set1(static_cast<S>(1) / static_cast<S>(samples));
+
         const V d0x = T::set1(static_cast<S>(sc.eye[0] + sc.focal * sc.fwd[0]));
         const V d0y = T::set1(static_cast<S>(sc.eye[1] + sc.focal * sc.fwd[1]));
         const V d0z = T::set1(static_cast<S>(sc.eye[2] + sc.focal * sc.fwd[2]));
@@ -440,48 +537,75 @@ template <typename V> struct Tracer {
         const V ey = T::set1(static_cast<S>(sc.eye[1]));
         const V ez = T::set1(static_cast<S>(sc.eye[2]));
 
-        std::vector<S> line(static_cast<size_t>(W) * 3);
-        S lane_buf[L];
+        alignas(64) S xs[L], ys[L], r_lane[L], g_lane[L], b_lane[L];
         uint64_t rays = 0;
 
         PackedScene<S> ps;
         ps.pack(sc);
 
-        for (int y = y0; y < y1; ++y) {
-            for (int x0 = 0; x0 < W; x0 += L) {
-                V accr = vzero, accg = vzero, accb = vzero;
-                S xs[L];
-                for (int i = 0; i < L; ++i) xs[i] = static_cast<S>(x0 + i);
+        for (int y = y0; y < y1; y += TH) {
+            const int rows_here = (y + TH <= y1) ? TH : (y1 - y);
+            for (int x0 = 0; x0 < W; x0 += TW) {
+                const int cols_here = (x0 + TW <= W) ? TW : (W - x0);
+                const bool full_tile = (rows_here == TH && cols_here == TW);
+
+                unsigned valid_bits = 0;
+                int valid_count = 0;
+                for (int ry = 0; ry < TH; ++ry) {
+                    const int py = (ry < rows_here) ? (y + ry) : y;
+                    for (int rx = 0; rx < TW; ++rx) {
+                        const int k = ry * TW + rx;
+                        const int px = (rx < cols_here) ? (x0 + rx) : x0;
+                        xs[k] = static_cast<S>(px);
+                        if (ry < rows_here && rx < cols_here) {
+                            valid_bits |= (1u << k);
+                            ++valid_count;
+                        }
+                        (void)py;
+                    }
+                }
+                const M tile_mask = full_tile ? T::mask_full() : T::mask_from_bits(valid_bits);
                 const V vx = T::load(xs);
+
+                V accr = vzero, accg = vzero, accb = vzero;
                 for (int si = 0; si < samples; ++si) {
                     const S jx = static_cast<S>(si % SS) / static_cast<S>(SS);
                     const S jy = static_cast<S>(si / SS) / static_cast<S>(SS);
+                    for (int ry = 0; ry < TH; ++ry) {
+                        const int py = (ry < rows_here) ? (y + ry) : y;
+                        const S y_val = static_cast<S>(py + 1 + jitter + jy);
+                        for (int rx = 0; rx < TW; ++rx) ys[ry * TW + rx] = y_val;
+                    }
                     const V sxv = T::sub(T::div(T::add(vx, T::set1(static_cast<S>(1 + jitter + jx))), vW), ndcx);
-                    const V syv = T::sub(ndcy, T::div(T::set1(static_cast<S>(y + 1 + jitter + jy)), vH));
+                    const V syv = T::sub(ndcy, T::div(T::load(ys), vH));
                     const V dx = T::madd(sxv, krx, T::madd(syv, kux, d0x));
                     const V dy = T::madd(sxv, kry, T::madd(syv, kuy, d0y));
                     const V dz = T::madd(sxv, krz, T::madd(syv, kuz, d0z));
                     V cr, cg, cb;
-                    trace(ps, depth_limit, ex, ey, ez, dx, dy, dz, 0, cr, cg, cb);
+                    trace(ps, depth_limit, tile_mask, ex, ey, ez, dx, dy, dz, 0, cr, cg, cb);
                     accr = T::add(accr, cr);
                     accg = T::add(accg, cg);
                     accb = T::add(accb, cb);
-                    rays += static_cast<uint64_t>(L);
+                    rays += static_cast<uint64_t>(valid_count);
                 }
-                const V invs = T::set1(static_cast<S>(1) / static_cast<S>(samples));
+
                 const V r0 = T::minv(T::maxv(T::mul(accr, invs), vzero), vone);
                 const V g0 = T::minv(T::maxv(T::mul(accg, invs), vzero), vone);
                 const V b0 = T::minv(T::maxv(T::mul(accb, invs), vzero), vone);
-                const int n = (x0 + L <= W) ? L : (W - x0);
-                T::store(lane_buf, r0);
-                for (int i = 0; i < n; ++i) line[(x0 + i) * 3 + 0] = lane_buf[i];
-                T::store(lane_buf, g0);
-                for (int i = 0; i < n; ++i) line[(x0 + i) * 3 + 1] = lane_buf[i];
-                T::store(lane_buf, b0);
-                for (int i = 0; i < n; ++i) line[(x0 + i) * 3 + 2] = lane_buf[i];
+                T::store(r_lane, r0);
+                T::store(g_lane, g0);
+                T::store(b_lane, b0);
+
+                for (int ry = 0; ry < rows_here; ++ry) {
+                    S* dst = buf + (static_cast<size_t>(y + ry) * W + x0) * 3;
+                    for (int rx = 0; rx < cols_here; ++rx) {
+                        const int k = ry * TW + rx;
+                        dst[rx * 3 + 0] = r_lane[k];
+                        dst[rx * 3 + 1] = g_lane[k];
+                        dst[rx * 3 + 2] = b_lane[k];
+                    }
+                }
             }
-            std::memcpy(buf + static_cast<size_t>(y) * W * 3, line.data(),
-                        static_cast<size_t>(W) * 3 * sizeof(S));
         }
         rays_out = rays;
     }
@@ -490,15 +614,8 @@ template <typename V> struct Tracer {
 } // namespace detail
 
 // ---------------------------------------------------------------------------
-// AVX-512 kernel entry points (implemented in raytrace_avx512.cpp).
-//
-// That translation unit is compiled with /arch:AVX512: MSVC only keeps __m512
-// values in native 512-bit registers when the ISA baseline contains AVX-512.
-// Under /arch:AVX2 it models every __m512 as a pair of 256-bit halves and
-// round-trips them through the stack around almost every operation, which
-// costs roughly an order of magnitude in this kernel.  Everything else stays
-// on /arch:AVX2 so the binary still runs on CPUs without AVX-512; these two
-// functions are only ever entered behind the runtime CPUID dispatch.
+// AVX-512 kernel entry points (implemented in raytrace_avx512.cpp under
+// /arch:AVX512).
 // ---------------------------------------------------------------------------
 uint64_t trace_lines_f16_avx512(const Scene& sc, const Config& cfg, float* buf,
                                 int width, int height, int y0, int y1, float jitter);

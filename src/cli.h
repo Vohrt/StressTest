@@ -1,8 +1,8 @@
 // Command line front end entry point.
 //
-// The executable is both the GUI and the CLI: gui/App.xaml.cpp implements
-// wWinMain, decides between the two, and calls cst::cli_main for the command
-// line.  src/cli_entry.cpp provides a plain main() for the CLI-only build.
+// The single build\cst.exe binary serves both the GUI and the CLI:
+// gui/App.xaml.cpp implements wWinMain, attaches a console when command-line
+// arguments are present, and dispatches to cst::cli_main() (src/main.cpp).
 #pragma once
 
 namespace cst {

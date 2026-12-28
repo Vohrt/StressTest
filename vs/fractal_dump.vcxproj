@@ -34,6 +34,14 @@
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
   <Import Project="CppSettings.props" />
   <ItemGroup>
+    <ProjectReference Include="cst_core.vcxproj">
+      <Project>{7C3F2A18-5B44-4E0A-9D21-3B6F5A8C0006}</Project>
+    </ProjectReference>
+    <ProjectReference Include="bench_fp.vcxproj">
+      <Project>{7C3F2A18-5B44-4E0A-9D21-3B6F5A8C0008}</Project>
+    </ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
     <ClCompile Include="..\tools\fractal_dump.cpp" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />

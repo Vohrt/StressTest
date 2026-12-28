@@ -454,6 +454,12 @@ public:
         blocks_.resize(static_cast<size_t>(threads_) * static_cast<size_t>(nblocks_));
     }
 
+    void clear() noexcept {
+        blocks_.clear();
+        blocks_.shrink_to_fit();
+        threads_ = 0;
+    }
+
     AlignedBlock* block(int worker_index, int slot) noexcept {
         if (worker_index < 0 || worker_index >= threads_) return nullptr;
         if (slot < 0 || slot >= nblocks_) return nullptr;
@@ -517,9 +523,14 @@ public:
     }
 
     void prepare(int threads) override {
+        healthy_.store(true, std::memory_order_relaxed);
         set_.reset(threads, 1, kReadBytes);
         digests_.assign(static_cast<size_t>(set_.threads()), 0);
+        expected_.assign(static_cast<size_t>(set_.threads()), 0);
+        have_expected_.assign(static_cast<size_t>(set_.threads()), 0);
         pinned_.assign(static_cast<size_t>(set_.threads()), 0);
+        // Pre-allocate and pre-fault all worker buffers before timing begins.
+        run_workers(set_.threads(), [this](int wi) { (void)ensure(wi); });
     }
 
     // One repetition: a full sequential pass over this worker's buffer.
@@ -536,7 +547,14 @@ public:
             ? mem_read_sweep_avx512(b->data, kReadBytes)
             : read_sweep_avx2(b->data, kReadBytes);
         if (worker >= 0 && worker < static_cast<int>(digests_.size())) {
-            digests_[static_cast<size_t>(worker)] = fold;
+            const size_t idx = static_cast<size_t>(worker);
+            digests_[idx] = fold;
+            if (!have_expected_[idx]) {
+                expected_[idx] = fold;
+                have_expected_[idx] = 1;
+            } else if (fold != expected_[idx]) {
+                healthy_.store(false, std::memory_order_relaxed);
+            }
         }
         return static_cast<double>(kReadBytes);
     }
@@ -546,6 +564,8 @@ public:
     // once the workers have been joined.
     uint64_t digest() const override { return fold_slots(digests_); }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
+    void release() override { set_.clear(); }
 
     std::string params() const override {
         return "buffer=" + std::to_string(kReadBytes / kMiB) + " MiB/thread, align=" +
@@ -569,7 +589,10 @@ public:
 private:
     BlockSet set_;
     WorkerValues digests_;
+    WorkerValues expected_;
+    WorkerFlags have_expected_;
     WorkerFlags pinned_;
+    std::atomic<bool> healthy_{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -592,9 +615,13 @@ public:
     }
 
     void prepare(int threads) override {
+        healthy_.store(true, std::memory_order_relaxed);
         set_.reset(threads, 1, kWriteBytes);
         digests_.assign(static_cast<size_t>(set_.threads()), 0);
+        expected_.assign(static_cast<size_t>(set_.threads()), 0);
+        have_expected_.assign(static_cast<size_t>(set_.threads()), 0);
         pinned_.assign(static_cast<size_t>(set_.threads()), 0);
+        run_workers(set_.threads(), [this](int wi) { (void)ensure(wi); });
     }
 
     // One repetition: a full sequential pass over this worker's buffer.
@@ -613,7 +640,14 @@ public:
             ? mem_write_sweep_avx512(b->data, kWriteBytes)
             : write_sweep_avx2(b->data, kWriteBytes);
         if (worker >= 0 && worker < static_cast<int>(digests_.size())) {
-            digests_[static_cast<size_t>(worker)] = fold;
+            const size_t idx = static_cast<size_t>(worker);
+            digests_[idx] = fold;
+            if (!have_expected_[idx]) {
+                expected_[idx] = fold;
+                have_expected_[idx] = 1;
+            } else if (fold != expected_[idx]) {
+                healthy_.store(false, std::memory_order_relaxed);
+            }
         }
         return static_cast<double>(kWriteBytes);
     }
@@ -623,6 +657,8 @@ public:
     // once the workers have been joined.
     uint64_t digest() const override { return fold_slots(digests_); }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
+    void release() override { set_.clear(); }
 
     std::string params() const override {
         return "buffer=" + std::to_string(kWriteBytes / kMiB) + " MiB/thread, align=" +
@@ -647,7 +683,10 @@ public:
 private:
     BlockSet set_;
     WorkerValues digests_;
+    WorkerValues expected_;
+    WorkerFlags have_expected_;
     WorkerFlags pinned_;
+    std::atomic<bool> healthy_{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -670,9 +709,13 @@ public:
     }
 
     void prepare(int threads) override {
+        healthy_.store(true, std::memory_order_relaxed);
         set_.reset(threads, 2, kCopyBytes);
         digests_.assign(static_cast<size_t>(set_.threads()), 0);
+        expected_.assign(static_cast<size_t>(set_.threads()), 0);
+        have_expected_.assign(static_cast<size_t>(set_.threads()), 0);
         pinned_.assign(static_cast<size_t>(set_.threads()), 0);
+        run_workers(set_.threads(), [this](int wi) { (void)ensure(wi); });
     }
 
     // One repetition: a full sequential pass over this worker's source buffer.
@@ -694,7 +737,14 @@ public:
             ? mem_copy_sweep_avx512(dst, src, kCopyBytes)
             : copy_sweep_avx2(dst, src, kCopyBytes);
         if (worker >= 0 && worker < static_cast<int>(digests_.size())) {
-            digests_[static_cast<size_t>(worker)] = fold;
+            const size_t idx = static_cast<size_t>(worker);
+            digests_[idx] = fold;
+            if (!have_expected_[idx]) {
+                expected_[idx] = fold;
+                have_expected_[idx] = 1;
+            } else if (fold != expected_[idx]) {
+                healthy_.store(false, std::memory_order_relaxed);
+            }
         }
         return static_cast<double>(kCopyBytes);
     }
@@ -704,6 +754,8 @@ public:
     // once the workers have been joined.
     uint64_t digest() const override { return fold_slots(digests_); }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
+    void release() override { set_.clear(); }
 
     std::string params() const override {
         return "src=" + std::to_string(kCopyBytes / kMiB) + " MiB (zeros, as AIDA64's), dst=" +
@@ -735,7 +787,10 @@ public:
 private:
     BlockSet set_;
     WorkerValues digests_;
+    WorkerValues expected_;
+    WorkerFlags have_expected_;
     WorkerFlags pinned_;
+    std::atomic<bool> healthy_{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -763,6 +818,7 @@ public:
     // Documented as a single-core test: only one chain exists.
     void prepare(int threads) override {
         (void)threads;
+        healthy_.store(true, std::memory_order_relaxed);
         set_.reset(1, 1, kLatBytes);
         digests_.assign(1, 0);
         pinned_.assign(1, 0);
@@ -773,17 +829,6 @@ public:
         (void)ensure();
     }
 
-    // One repetition: one full traversal of the chain, which is a single cycle
-    // over every node, so it performs exactly kLatNodes dependent loads and ends
-    // back on the entry node.
-    //
-    // Returns the NUMBER OF DEPENDENT LOADS.  The reported unit is ns, which the
-    // harness's forward throughput formula cannot produce, so per-access latency
-    // is derived as:  ns_per_access = elapsed_seconds * 1e9 / sum(work).
-    //
-    // Worker 0 does the work regardless of thread_count (thread_count > 1 means
-    // the harness oversubscribed a single-core test); every other worker returns
-    // 0 immediately without touching memory.
     double run_once(int worker, int thread_count, double min_seconds) override {
         (void)thread_count;
         (void)min_seconds;   // one bounded traversal (~0.3 s) is below the budget
@@ -792,30 +837,29 @@ public:
         if (!b) return 0.0;
         pin_worker_once(0, pinned_);
 
-        // A full cycle returns to the entry node: observable proof the chase
-        // ran.  The structure digest is computed once at build time, not here:
-        // it would scan the whole 512 MiB and pollute the timed repetition.
-        sink_[0] = chase(b->data);
+        // A full Hamiltonian cycle MUST return to the entry node 0.
+        const uint32_t last = chase(b->data);
+        sink_[0] = last;
+        if (last != 0) healthy_.store(false, std::memory_order_relaxed);
         return static_cast<double>(kLatNodes);
     }
 
-    // Digest of the *structure* (FNV-1a over every node's successor), not of the
-    // traversal: the chain itself is deterministic, and repeating the traversal
-    // reproduces exactly this value.
-    // Worker-independent: the harness verifies one digest per benchmark, so fold
-    // every worker slot together.  Each slot has a single writer, so this is safe
-    // once the workers have been joined.
     uint64_t digest() const override { return fold_slots(digests_); }
     bool has_digest() const override { return true; }
-    // This is the only memory test that gets a golden reference.  The latency
-    // test is single-threaded and walks a fixed pointer chain, so its
-    // fingerprint is a genuine function of the workload.  The read/write/copy
-    // bandwidth tests deliberately have none: throughput is a timing
-    // measurement with no canonical "correct" value, and hashing N per-worker
-    // buffers would make the fingerprint depend on the thread count.  Their
-    // correctness is covered by selftest_memory.exe instead.
-    uint64_t full_digest() const override { return  corrupt_if_testing(fold_slots(digests_)); }
-    bool has_full_digest() const override { return  true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
+
+    // Re-computes chain_digest over the live 512 MiB pointer chain after
+    // measurement so any mid-run DRAM corruption in the chain is detected.
+    uint64_t full_digest() const override {
+        MemLatencyBench* self = const_cast<MemLatencyBench*>(this);
+        AlignedBlock* b = self->ensure();
+        if (!b || !b->data) return 0;
+        const uint32_t closed = chase(b->data);
+        const uint64_t d = chain_digest(b->data) ^ (closed == 0 ? 0ull : ~0ull);
+        return fold_one(d);
+    }
+    bool has_full_digest() const override { return true; }
+    void release() override { set_.clear(); }
 
     std::string params() const override {
         return  "chain=" + std::to_string(kLatBytes / kMiB) + " MiB, nodes=" +
@@ -926,6 +970,7 @@ private:
     WorkerValues digests_;
     WorkerFlags pinned_;
     WorkerValues sink_;   // final chain index of the last traversal (0 == closed)
+    std::atomic<bool> healthy_{true};
 };
 
 // ---------------------------------------------------------------------------
@@ -1033,10 +1078,10 @@ TimeResult time_kernel(RepFn rep, int threads, double seconds) {
 // ---------------------------------------------------------------------------
 // Factories
 // ---------------------------------------------------------------------------
-Benchmark* make_bench_mem_read() { return new MemReadBench(); }
-Benchmark* make_bench_mem_write() { return new MemWriteBench(); }
-Benchmark* make_bench_mem_copy() { return new MemCopyBench(); }
-Benchmark* make_bench_mem_latency() { return new MemLatencyBench(); }
+Benchmark* make_bench_mem_read() { static MemReadBench b; return &b; }
+Benchmark* make_bench_mem_write() { static MemWriteBench b; return &b; }
+Benchmark* make_bench_mem_copy() { static MemCopyBench b; return &b; }
+Benchmark* make_bench_mem_latency() { static MemLatencyBench b; return &b; }
 
 // ---------------------------------------------------------------------------
 // Self-test

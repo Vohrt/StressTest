@@ -91,9 +91,15 @@ public:
     virtual double run_once(int worker, int thread_count, double min_seconds) = 0;
 
     // Digest of the most recent output, used to prove the workload really ran
-    // and produced identical results in every repetition.
+    // and produced identical results in every repetition.  Called only after
+    // worker threads have joined.
     virtual uint64_t digest() const { return 0; }
     virtual bool has_digest() const { return false; }
+
+    // Lock-free health flag updated by each worker thread on its own private
+    // state during run_once().  Allows sustained mode to detect mid-run
+    // corruption on any core without cross-thread buffer races.
+    virtual bool workers_healthy() const { return true; }
 
     // Fingerprint of a fixed, reproducible reference result for this workload.
     // This is what gets compared against the recorded golden reference, so it
@@ -102,6 +108,10 @@ public:
     // the signal the score-0-on-mismatch behaviour depends on.
     virtual uint64_t full_digest() const { return digest(); }
     virtual bool has_full_digest() const { return false; }
+
+    // Release large working-set buffers after a measurement finishes so idle
+    // CLI/GUI sessions do not retain gigabytes of memory.
+    virtual void release() {}
 
     // Workload parameter string for reporting.
     virtual std::string params() const { return {}; }

@@ -1,33 +1,60 @@
 #pragma once
 // ===========================================================================
-// NGFractal kernels, algorithmically aligned with AIDA64 8.40.8500.
+// NGFractal kernels, algorithmically and instruction-level aligned with
+// AIDA64 8.40.8500 (aida_bench64.dll v4.7.931.8).
 //
 // Everything below mirrors what aida_bench64.dll's NGFractal method tables
 // actually execute (evidence: docs/reverse-engineering.md):
 //
-//  * Julia    - 1024x1024, 999 iterations, f32 pipeline.  z0 = pixel,
+//  * Julia    - 1024x1024, 999 iterations, f32 FMA3 pipeline (4-row x 16-lane
+//               AVX-512F or 4-row x 8-lane AVX2+FMA3).  z0 = pixel,
 //               c = -0.770885 + 0.1i, escape test |z|^2 < 4 evaluated before
 //               each update; the pixel counts how many tests held, so interior
 //               pixels reach 999.
-//  * Mandel   - 1024x1024, 999 iterations, f64 pipeline.  z0 = c = pixel with
+//  * Mandel   - 1024x1024, 999 iterations, f64 FMA3 pipeline (4-row x 8-lane
+//               AVX-512F or 4-row x 4-lane AVX2+FMA3).  z0 = c = pixel with
 //               the same escape test.  Pixels with |c| >= 2 fail the very
 //               first test and count 0 - the black disc outside the radius-2
 //               circle in AIDA64's own frame dumps.
-//  * SinJulia - 256x256, 70 iterations, x87 extended-precision pipeline
-//               (emulated in double here).  z0 = pixel, c = 0.98059 + 0.45075i,
-//               z' = c*sin(z); the pixel counts completed iterations, stopping
-//               when Re(sin z) + Im(sin z) >= 64 or |Im z'| >= 708.390625.
+//  * SinJulia - 256x256, 70 iterations, authentic 80-bit x87 extended-precision
+//               pipeline (src/sinjulia_x87.asm, matching X87_fcomi_w/fscale at
+//               0x527f80).  z0 = pixel, c = 0.98059 + 0.45075i, z' = c*sin(z);
+//               the pixel counts completed iterations, stopping when
+//               Re(sin z) + Im(sin z) >= 64.0f or |Im z'| >= 708.390625.
 //
 // View geometry (all three methods): a square window of half-extent `ext`
 // centred on (cx, cy) is rasterised from its top-left corner with no
 // half-pixel offset, then rotated about the complex origin by pi/400 radians
 // per frame.  AIDA64 animates every benchmark frame this way; the per-frame
-// pixel-iteration count never changes.
+// throughput is independent of the thread count (each worker renders complete
+// frames starting at frame = worker_index and stepping by thread_count).
 // ===========================================================================
+#include "common.h"
+#include "fractal_avx512.h"
 #include "simd.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+
+extern "C" {
+
+struct SinJuliaRowArgs {
+    double xr0;
+    double xi0;
+    double crx;
+    double cix;
+    double cre;
+    double cim;
+    float  inv_iter;
+    int    width;
+    int    max_iter;
+    int    pad;
+};
+
+void cst_sinjulia_row_x87(const SinJuliaRowArgs* args, float* out_row);
+
+} // extern "C"
 
 namespace cst {
 namespace fractal {
@@ -98,123 +125,321 @@ inline View make_view(const Params& p, double theta) {
     return v;
 }
 
+inline bool avx512_fractal_enabled() {
+    static const bool no_avx512 = [] {
+        const char* s = std::getenv("CST_NO_AVX512");
+        return s != nullptr && s[0] != '\0' && s[0] != '0';
+    }();
+    return cpu_info().has_avx512f && !no_avx512;
+}
+
+inline const char* method_name(Kind kind) {
+    switch (kind) {
+        case Kind::Julia:
+            return avx512_fractal_enabled() ? "AVX512F_4x16_FMA3" : "AVX2_4x8_FMA3";
+        case Kind::Mandel:
+            return avx512_fractal_enabled() ? "AVX512F_4x8_FMA3" : "AVX2_4x4_FMA3";
+        case Kind::SinJulia:
+            return "X87_80bit_fcomip_f2xm1";
+    }
+    return "unknown";
+}
+
 // ---------------------------------------------------------------------------
-// Julia: f32 pipeline (the reference kernel keeps its whole state block in
-// floats, so the pixel mapping is float too).
+// Julia (AVX2+FMA3): 4-row x 8-column f32 FMA3 pipeline (32 pixels in flight).
+// Uses the exact same IEEE-754 FMA evaluation order as julia_rows_avx512 and
+// scalar FMA so all widths match bit-for-bit.
 // ---------------------------------------------------------------------------
-inline void julia_row(const Params& p, const View& v, int y, float* row) {
-    using simd::F8;
+inline void julia_rows_avx2(const Params& p, const View& v, int y0, int y1,
+                            float* out, int stride) {
     const float cxs = static_cast<float>(v.crx);
     const float cys = static_cast<float>(v.cix);
     const float rsx = static_cast<float>(v.rrx);
     const float rsy = static_cast<float>(v.rix);
-    const F8 vcr(static_cast<float>(p.cre));
-    const F8 vci(static_cast<float>(p.cim));
-    const F8 four(4.0f), one(1.0f), zero(0.0f), two(2.0f);
-    const float inv_iter = 1.0f / static_cast<float>(p.max_iter);
+    const float vcre = static_cast<float>(v.cre);
+    const float vcim = static_cast<float>(v.cim);
 
-    float xr = static_cast<float>(v.cre) + static_cast<float>(y) * rsx;
-    float xi = static_cast<float>(v.cim) + static_cast<float>(y) * rsy;
-    for (int x = 0; x < p.w; x += 8) {
-        float lr[8], li[8];
-        for (int k = 0; k < 8; ++k) {
-            lr[k] = xr;
-            li[k] = xi;
-            xr += cxs;
-            xi += cys;
+    const __m256 vcr = _mm256_set1_ps(static_cast<float>(p.cre));
+    const __m256 vci = _mm256_set1_ps(static_cast<float>(p.cim));
+    const __m256 vcxs = _mm256_set1_ps(cxs);
+    const __m256 vcys = _mm256_set1_ps(cys);
+    const __m256 four = _mm256_set1_ps(4.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 vinv = _mm256_set1_ps(1.0f / static_cast<float>(p.max_iter));
+    const __m256 lane_off = _mm256_set_ps(7.f, 6.f, 5.f, 4.f, 3.f, 2.f, 1.f, 0.f);
+    const __m256 all_true = _mm256_castsi256_ps(_mm256_set1_epi32(-1));
+
+    int y = y0;
+    for (; y + 4 <= y1; y += 4) {
+        const __m256 rxr0 = _mm256_set1_ps(vcre + static_cast<float>(y + 0) * rsx);
+        const __m256 rxi0 = _mm256_set1_ps(vcim + static_cast<float>(y + 0) * rsy);
+        const __m256 rxr1 = _mm256_set1_ps(vcre + static_cast<float>(y + 1) * rsx);
+        const __m256 rxi1 = _mm256_set1_ps(vcim + static_cast<float>(y + 1) * rsy);
+        const __m256 rxr2 = _mm256_set1_ps(vcre + static_cast<float>(y + 2) * rsx);
+        const __m256 rxi2 = _mm256_set1_ps(vcim + static_cast<float>(y + 2) * rsy);
+        const __m256 rxr3 = _mm256_set1_ps(vcre + static_cast<float>(y + 3) * rsx);
+        const __m256 rxi3 = _mm256_set1_ps(vcim + static_cast<float>(y + 3) * rsy);
+
+        float* row0 = out + static_cast<size_t>(y + 0 - y0) * stride;
+        float* row1 = out + static_cast<size_t>(y + 1 - y0) * stride;
+        float* row2 = out + static_cast<size_t>(y + 2 - y0) * stride;
+        float* row3 = out + static_cast<size_t>(y + 3 - y0) * stride;
+
+        for (int x = 0; x < p.w; x += 8) {
+            const __m256 vx = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), lane_off);
+
+            __m256 zr0 = _mm256_fmadd_ps(vx, vcxs, rxr0);
+            __m256 zi0 = _mm256_fmadd_ps(vx, vcys, rxi0);
+            __m256 zr1 = _mm256_fmadd_ps(vx, vcxs, rxr1);
+            __m256 zi1 = _mm256_fmadd_ps(vx, vcys, rxi1);
+            __m256 zr2 = _mm256_fmadd_ps(vx, vcxs, rxr2);
+            __m256 zi2 = _mm256_fmadd_ps(vx, vcys, rxi2);
+            __m256 zr3 = _mm256_fmadd_ps(vx, vcxs, rxr3);
+            __m256 zi3 = _mm256_fmadd_ps(vx, vcys, rxi3);
+
+            __m256 cnt0 = _mm256_setzero_ps();
+            __m256 cnt1 = _mm256_setzero_ps();
+            __m256 cnt2 = _mm256_setzero_ps();
+            __m256 cnt3 = _mm256_setzero_ps();
+
+            __m256 act0 = all_true, act1 = all_true, act2 = all_true, act3 = all_true;
+
+            for (int it = 0; it < p.max_iter; ++it) {
+                const __m256 r2_0 = _mm256_fmadd_ps(zr0, zr0, _mm256_mul_ps(zi0, zi0));
+                const __m256 r2_1 = _mm256_fmadd_ps(zr1, zr1, _mm256_mul_ps(zi1, zi1));
+                const __m256 r2_2 = _mm256_fmadd_ps(zr2, zr2, _mm256_mul_ps(zi2, zi2));
+                const __m256 r2_3 = _mm256_fmadd_ps(zr3, zr3, _mm256_mul_ps(zi3, zi3));
+
+                act0 = _mm256_and_ps(act0, _mm256_cmp_ps(r2_0, four, _CMP_LT_OQ));
+                act1 = _mm256_and_ps(act1, _mm256_cmp_ps(r2_1, four, _CMP_LT_OQ));
+                act2 = _mm256_and_ps(act2, _mm256_cmp_ps(r2_2, four, _CMP_LT_OQ));
+                act3 = _mm256_and_ps(act3, _mm256_cmp_ps(r2_3, four, _CMP_LT_OQ));
+
+                const __m256 any01 = _mm256_or_ps(act0, act1);
+                const __m256 any23 = _mm256_or_ps(act2, act3);
+                if (_mm256_movemask_ps(_mm256_or_ps(any01, any23)) == 0) break;
+
+                cnt0 = _mm256_add_ps(cnt0, _mm256_and_ps(act0, one));
+                cnt1 = _mm256_add_ps(cnt1, _mm256_and_ps(act1, one));
+                cnt2 = _mm256_add_ps(cnt2, _mm256_and_ps(act2, one));
+                cnt3 = _mm256_add_ps(cnt3, _mm256_and_ps(act3, one));
+
+                const __m256 nzr0 = _mm256_fmadd_ps(zr0, zr0, _mm256_fnmadd_ps(zi0, zi0, vcr));
+                const __m256 nzr1 = _mm256_fmadd_ps(zr1, zr1, _mm256_fnmadd_ps(zi1, zi1, vcr));
+                const __m256 nzr2 = _mm256_fmadd_ps(zr2, zr2, _mm256_fnmadd_ps(zi2, zi2, vcr));
+                const __m256 nzr3 = _mm256_fmadd_ps(zr3, zr3, _mm256_fnmadd_ps(zi3, zi3, vcr));
+
+                zi0 = _mm256_fmadd_ps(_mm256_add_ps(zr0, zr0), zi0, vci);
+                zi1 = _mm256_fmadd_ps(_mm256_add_ps(zr1, zr1), zi1, vci);
+                zi2 = _mm256_fmadd_ps(_mm256_add_ps(zr2, zr2), zi2, vci);
+                zi3 = _mm256_fmadd_ps(_mm256_add_ps(zr3, zr3), zi3, vci);
+
+                zr0 = nzr0; zr1 = nzr1; zr2 = nzr2; zr3 = nzr3;
+            }
+
+            const __m256 s0 = _mm256_mul_ps(cnt0, vinv);
+            const __m256 s1 = _mm256_mul_ps(cnt1, vinv);
+            const __m256 s2 = _mm256_mul_ps(cnt2, vinv);
+            const __m256 s3 = _mm256_mul_ps(cnt3, vinv);
+            const int rem = p.w - x;
+            if (rem >= 8) {
+                _mm256_storeu_ps(row0 + x, s0);
+                _mm256_storeu_ps(row1 + x, s1);
+                _mm256_storeu_ps(row2 + x, s2);
+                _mm256_storeu_ps(row3 + x, s3);
+            } else {
+                alignas(32) float tmp[8];
+                _mm256_store_ps(tmp, s0); for (int k = 0; k < rem; ++k) row0[x + k] = tmp[k];
+                _mm256_store_ps(tmp, s1); for (int k = 0; k < rem; ++k) row1[x + k] = tmp[k];
+                _mm256_store_ps(tmp, s2); for (int k = 0; k < rem; ++k) row2[x + k] = tmp[k];
+                _mm256_store_ps(tmp, s3); for (int k = 0; k < rem; ++k) row3[x + k] = tmp[k];
+            }
         }
-        F8 zr(lr[0], lr[1], lr[2], lr[3], lr[4], lr[5], lr[6], lr[7]);
-        F8 zi(li[0], li[1], li[2], li[3], li[4], li[5], li[6], li[7]);
-        F8 count = F8::zero();
+    }
 
-        for (int it = 0; it < p.max_iter; ++it) {
-            const F8 inside = simd::cmp_lt(zr * zr + zi * zi, four);
-            if (!simd::any_true(inside)) break;
-            count = count + simd::select(inside, one, zero);
-            const F8 nzr = zr * zr - zi * zi + vcr;
-            zi = two * zr * zi + vci;
-            zr = nzr;
+    for (; y < y1; ++y) {
+        const __m256 rxr = _mm256_set1_ps(vcre + static_cast<float>(y) * rsx);
+        const __m256 rxi = _mm256_set1_ps(vcim + static_cast<float>(y) * rsy);
+        float* row = out + static_cast<size_t>(y - y0) * stride;
+        for (int x = 0; x < p.w; x += 8) {
+            const __m256 vx = _mm256_add_ps(_mm256_set1_ps(static_cast<float>(x)), lane_off);
+            __m256 zr = _mm256_fmadd_ps(vx, vcxs, rxr);
+            __m256 zi = _mm256_fmadd_ps(vx, vcys, rxi);
+            __m256 cnt = _mm256_setzero_ps();
+            __m256 act = all_true;
+            for (int it = 0; it < p.max_iter; ++it) {
+                const __m256 r2 = _mm256_fmadd_ps(zr, zr, _mm256_mul_ps(zi, zi));
+                act = _mm256_and_ps(act, _mm256_cmp_ps(r2, four, _CMP_LT_OQ));
+                if (_mm256_movemask_ps(act) == 0) break;
+                cnt = _mm256_add_ps(cnt, _mm256_and_ps(act, one));
+                const __m256 nzr = _mm256_fmadd_ps(zr, zr, _mm256_fnmadd_ps(zi, zi, vcr));
+                zi = _mm256_fmadd_ps(_mm256_add_ps(zr, zr), zi, vci);
+                zr = nzr;
+            }
+            const __m256 s = _mm256_mul_ps(cnt, vinv);
+            const int rem = p.w - x;
+            if (rem >= 8) {
+                _mm256_storeu_ps(row + x, s);
+            } else {
+                alignas(32) float tmp[8];
+                _mm256_store_ps(tmp, s);
+                for (int k = 0; k < rem; ++k) row[x + k] = tmp[k];
+            }
         }
-
-        float out[8];
-        count.store(out);
-        const int n = (p.w - x < 8) ? (p.w - x) : 8;
-        for (int k = 0; k < n; ++k) row[x + k] = out[k] * inv_iter;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Mandel: f64 pipeline, z0 = c = pixel (that is what the AIDA64 kernel loads
-// into both its "z" and its "c" registers).
+// Mandel (AVX2+FMA3): 4-row x 4-column f64 FMA3 pipeline (16 pixels in flight).
 // ---------------------------------------------------------------------------
-inline void mandel_row(const Params& p, const View& v, int y, float* row) {
-    using simd::D4;
-    const D4 four(4.0), one(1.0), zero(0.0), two(2.0);
+inline void mandel_rows_avx2(const Params& p, const View& v, int y0, int y1,
+                             float* out, int stride) {
+    const __m256d vcxs = _mm256_set1_pd(v.crx);
+    const __m256d vcys = _mm256_set1_pd(v.cix);
+    const __m256d four = _mm256_set1_pd(4.0);
+    const __m256d one = _mm256_set1_pd(1.0);
     const float inv_iter = 1.0f / static_cast<float>(p.max_iter);
+    const __m256d lane_off = _mm256_set_pd(3.0, 2.0, 1.0, 0.0);
+    const __m256d all_true = _mm256_castsi256_pd(_mm256_set1_epi64x(-1));
 
-    double xr = v.cre + static_cast<double>(y) * v.rrx;
-    double xi = v.cim + static_cast<double>(y) * v.rix;
-    for (int x = 0; x < p.w; x += 4) {
-        double lr[4], li[4];
-        for (int k = 0; k < 4; ++k) {
-            lr[k] = xr;
-            li[k] = xi;
-            xr += v.crx;
-            xi += v.cix;
+    int y = y0;
+    for (; y + 4 <= y1; y += 4) {
+        const __m256d rxr0 = _mm256_set1_pd(v.cre + static_cast<double>(y + 0) * v.rrx);
+        const __m256d rxi0 = _mm256_set1_pd(v.cim + static_cast<double>(y + 0) * v.rix);
+        const __m256d rxr1 = _mm256_set1_pd(v.cre + static_cast<double>(y + 1) * v.rrx);
+        const __m256d rxi1 = _mm256_set1_pd(v.cim + static_cast<double>(y + 1) * v.rix);
+        const __m256d rxr2 = _mm256_set1_pd(v.cre + static_cast<double>(y + 2) * v.rrx);
+        const __m256d rxi2 = _mm256_set1_pd(v.cim + static_cast<double>(y + 2) * v.rix);
+        const __m256d rxr3 = _mm256_set1_pd(v.cre + static_cast<double>(y + 3) * v.rrx);
+        const __m256d rxi3 = _mm256_set1_pd(v.cim + static_cast<double>(y + 3) * v.rix);
+
+        float* row0 = out + static_cast<size_t>(y + 0 - y0) * stride;
+        float* row1 = out + static_cast<size_t>(y + 1 - y0) * stride;
+        float* row2 = out + static_cast<size_t>(y + 2 - y0) * stride;
+        float* row3 = out + static_cast<size_t>(y + 3 - y0) * stride;
+
+        for (int x = 0; x < p.w; x += 4) {
+            const __m256d vx = _mm256_add_pd(_mm256_set1_pd(static_cast<double>(x)), lane_off);
+
+            const __m256d cr0 = _mm256_fmadd_pd(vx, vcxs, rxr0);
+            const __m256d ci0 = _mm256_fmadd_pd(vx, vcys, rxi0);
+            const __m256d cr1 = _mm256_fmadd_pd(vx, vcxs, rxr1);
+            const __m256d ci1 = _mm256_fmadd_pd(vx, vcys, rxi1);
+            const __m256d cr2 = _mm256_fmadd_pd(vx, vcxs, rxr2);
+            const __m256d ci2 = _mm256_fmadd_pd(vx, vcys, rxi2);
+            const __m256d cr3 = _mm256_fmadd_pd(vx, vcxs, rxr3);
+            const __m256d ci3 = _mm256_fmadd_pd(vx, vcys, rxi3);
+
+            __m256d zr0 = cr0, zi0 = ci0;
+            __m256d zr1 = cr1, zi1 = ci1;
+            __m256d zr2 = cr2, zi2 = ci2;
+            __m256d zr3 = cr3, zi3 = ci3;
+
+            __m256d cnt0 = _mm256_setzero_pd();
+            __m256d cnt1 = _mm256_setzero_pd();
+            __m256d cnt2 = _mm256_setzero_pd();
+            __m256d cnt3 = _mm256_setzero_pd();
+
+            __m256d act0 = all_true, act1 = all_true, act2 = all_true, act3 = all_true;
+
+            for (int it = 0; it < p.max_iter; ++it) {
+                const __m256d r2_0 = _mm256_fmadd_pd(zr0, zr0, _mm256_mul_pd(zi0, zi0));
+                const __m256d r2_1 = _mm256_fmadd_pd(zr1, zr1, _mm256_mul_pd(zi1, zi1));
+                const __m256d r2_2 = _mm256_fmadd_pd(zr2, zr2, _mm256_mul_pd(zi2, zi2));
+                const __m256d r2_3 = _mm256_fmadd_pd(zr3, zr3, _mm256_mul_pd(zi3, zi3));
+
+                act0 = _mm256_and_pd(act0, _mm256_cmp_pd(r2_0, four, _CMP_LT_OQ));
+                act1 = _mm256_and_pd(act1, _mm256_cmp_pd(r2_1, four, _CMP_LT_OQ));
+                act2 = _mm256_and_pd(act2, _mm256_cmp_pd(r2_2, four, _CMP_LT_OQ));
+                act3 = _mm256_and_pd(act3, _mm256_cmp_pd(r2_3, four, _CMP_LT_OQ));
+
+                const __m256d any01 = _mm256_or_pd(act0, act1);
+                const __m256d any23 = _mm256_or_pd(act2, act3);
+                if (_mm256_movemask_pd(_mm256_or_pd(any01, any23)) == 0) break;
+
+                cnt0 = _mm256_add_pd(cnt0, _mm256_and_pd(act0, one));
+                cnt1 = _mm256_add_pd(cnt1, _mm256_and_pd(act1, one));
+                cnt2 = _mm256_add_pd(cnt2, _mm256_and_pd(act2, one));
+                cnt3 = _mm256_add_pd(cnt3, _mm256_and_pd(act3, one));
+
+                const __m256d nzr0 = _mm256_fmadd_pd(zr0, zr0, _mm256_fnmadd_pd(zi0, zi0, cr0));
+                const __m256d nzr1 = _mm256_fmadd_pd(zr1, zr1, _mm256_fnmadd_pd(zi1, zi1, cr1));
+                const __m256d nzr2 = _mm256_fmadd_pd(zr2, zr2, _mm256_fnmadd_pd(zi2, zi2, cr2));
+                const __m256d nzr3 = _mm256_fmadd_pd(zr3, zr3, _mm256_fnmadd_pd(zi3, zi3, cr3));
+
+                zi0 = _mm256_fmadd_pd(_mm256_add_pd(zr0, zr0), zi0, ci0);
+                zi1 = _mm256_fmadd_pd(_mm256_add_pd(zr1, zr1), zi1, ci1);
+                zi2 = _mm256_fmadd_pd(_mm256_add_pd(zr2, zr2), zi2, ci2);
+                zi3 = _mm256_fmadd_pd(_mm256_add_pd(zr3, zr3), zi3, ci3);
+
+                zr0 = nzr0; zr1 = nzr1; zr2 = nzr2; zr3 = nzr3;
+            }
+
+            alignas(32) double out_d[4];
+            const int rem = (p.w - x < 4) ? (p.w - x) : 4;
+            _mm256_store_pd(out_d, cnt0); for (int k = 0; k < rem; ++k) row0[x + k] = static_cast<float>(out_d[k]) * inv_iter;
+            _mm256_store_pd(out_d, cnt1); for (int k = 0; k < rem; ++k) row1[x + k] = static_cast<float>(out_d[k]) * inv_iter;
+            _mm256_store_pd(out_d, cnt2); for (int k = 0; k < rem; ++k) row2[x + k] = static_cast<float>(out_d[k]) * inv_iter;
+            _mm256_store_pd(out_d, cnt3); for (int k = 0; k < rem; ++k) row3[x + k] = static_cast<float>(out_d[k]) * inv_iter;
         }
-        D4 zr(lr[0], lr[1], lr[2], lr[3]);
-        D4 zi(li[0], li[1], li[2], li[3]);
-        const D4 cr = zr, ci = zi;   // z0 = c = pixel
-        D4 count = D4::zero();
+    }
 
-        for (int it = 0; it < p.max_iter; ++it) {
-            const D4 inside = simd::cmp_lt(zr * zr + zi * zi, four);
-            if (!simd::any_true(inside)) break;
-            count = count + simd::select(inside, one, zero);
-            const D4 nzr = zr * zr - zi * zi + cr;
-            zi = two * zr * zi + ci;
-            zr = nzr;
+    for (; y < y1; ++y) {
+        const __m256d rxr = _mm256_set1_pd(v.cre + static_cast<double>(y) * v.rrx);
+        const __m256d rxi = _mm256_set1_pd(v.cim + static_cast<double>(y) * v.rix);
+        float* row = out + static_cast<size_t>(y - y0) * stride;
+        for (int x = 0; x < p.w; x += 4) {
+            const __m256d vx = _mm256_add_pd(_mm256_set1_pd(static_cast<double>(x)), lane_off);
+            const __m256d cr = _mm256_fmadd_pd(vx, vcxs, rxr);
+            const __m256d ci = _mm256_fmadd_pd(vx, vcys, rxi);
+            __m256d zr = cr, zi = ci;
+            __m256d cnt = _mm256_setzero_pd();
+            __m256d act = all_true;
+            for (int it = 0; it < p.max_iter; ++it) {
+                const __m256d r2 = _mm256_fmadd_pd(zr, zr, _mm256_mul_pd(zi, zi));
+                act = _mm256_and_pd(act, _mm256_cmp_pd(r2, four, _CMP_LT_OQ));
+                if (_mm256_movemask_pd(act) == 0) break;
+                cnt = _mm256_add_pd(cnt, _mm256_and_pd(act, one));
+                const __m256d nzr = _mm256_fmadd_pd(zr, zr, _mm256_fnmadd_pd(zi, zi, cr));
+                zi = _mm256_fmadd_pd(_mm256_add_pd(zr, zr), zi, ci);
+                zr = nzr;
+            }
+            alignas(32) double out_d[4];
+            _mm256_store_pd(out_d, cnt);
+            const int rem = (p.w - x < 4) ? (p.w - x) : 4;
+            for (int k = 0; k < rem; ++k)
+                row[x + k] = static_cast<float>(out_d[k]) * inv_iter;
         }
-
-        double out[4];
-        count.store(out);
-        const int n = (p.w - x < 4) ? (p.w - x) : 4;
-        for (int k = 0; k < n; ++k)
-            row[x + k] = static_cast<float>(out[k]) * inv_iter;
     }
 }
 
 // ---------------------------------------------------------------------------
-// SinJulia: scalar double transcendental loop (the reference runs the same
-// formulas through x87 80-bit arithmetic).
+// SinJulia: authentic 80-bit x87 extended-precision row kernel (sinjulia_x87.asm),
+// matching AIDA64's X87_fcomi_w/fscale (0x527f80).
 // ---------------------------------------------------------------------------
 inline void sinjulia_row(const Params& p, const View& v, int y, float* row) {
-    const double t_sum = 64.0;          // Re(sin z) + Im(sin z) escape (f32 64.0f)
-    const double t_comp = 708.390625;   // |Im z'| escape (0x4086232000000000)
-    const float inv_iter = 1.0f / static_cast<float>(p.max_iter);
+    SinJuliaRowArgs args;
+    args.xr0 = v.cre + static_cast<double>(y) * v.rrx;
+    args.xi0 = v.cim + static_cast<double>(y) * v.rix;
+    args.crx = v.crx;
+    args.cix = v.cix;
+    args.cre = p.cre;
+    args.cim = p.cim;
+    args.inv_iter = 1.0f / static_cast<float>(p.max_iter);
+    args.width = p.w;
+    args.max_iter = p.max_iter;
+    args.pad = 0;
+    cst_sinjulia_row_x87(&args, row);
+}
 
-    double xr = v.cre + static_cast<double>(y) * v.rrx;
-    double xi = v.cim + static_cast<double>(y) * v.rix;
-    for (int x = 0; x < p.w; ++x) {
-        double re = xr;
-        double im = xi;
-        xr += v.crx;
-        xi += v.cix;
+inline void julia_row(const Params& p, const View& v, int y, float* row) {
+    if (avx512_fractal_enabled()) julia_rows_avx512(p, v, y, y + 1, row, p.w);
+    else julia_rows_avx2(p, v, y, y + 1, row, p.w);
+}
 
-        int count = 0;
-        for (int it = 0; it < p.max_iter; ++it) {
-            const double wr = std::sin(re) * std::cosh(im);  // sin(z) = sin(x)cosh(y) + i cos(x)sinh(y)
-            const double wi = std::cos(re) * std::sinh(im);
-            if (wr + wi >= t_sum) break;
-            const double nre = p.cre * wr - p.cim * wi;      // z' = c * sin(z)
-            const double nim = p.cre * wi + p.cim * wr;
-            if (std::fabs(nim) >= t_comp) break;
-            re = nre;
-            im = nim;
-            ++count;
-        }
-        row[x] = static_cast<float>(count) * inv_iter;
-    }
+inline void mandel_row(const Params& p, const View& v, int y, float* row) {
+    if (avx512_fractal_enabled()) mandel_rows_avx512(p, v, y, y + 1, row, p.w);
+    else mandel_rows_avx2(p, v, y, y + 1, row, p.w);
 }
 
 // ---------------------------------------------------------------------------
@@ -228,12 +453,25 @@ inline void render_row(const Params& p, const View& v, int y, float* row) {
     }
 }
 
-// Renders rows [y0, y1) into `out`, which holds row y0 first (stride floats
-// per row).
+// Renders rows [y0, y1) into `out`, which holds row y0 first (`stride` floats
+// per row).  Julia and Mandel use 4-row 2D FMA3 tiles across [y0, y1).
 inline void render_rows(const Params& p, const View& v, int y0, int y1,
                         float* out, int stride) {
-    for (int y = y0; y < y1; ++y)
-        render_row(p, v, y, out + static_cast<size_t>(y - y0) * stride);
+    if (y0 >= y1) return;
+    switch (p.kind) {
+        case Kind::Julia:
+            if (avx512_fractal_enabled()) julia_rows_avx512(p, v, y0, y1, out, stride);
+            else julia_rows_avx2(p, v, y0, y1, out, stride);
+            break;
+        case Kind::Mandel:
+            if (avx512_fractal_enabled()) mandel_rows_avx512(p, v, y0, y1, out, stride);
+            else mandel_rows_avx2(p, v, y0, y1, out, stride);
+            break;
+        case Kind::SinJulia:
+            for (int y = y0; y < y1; ++y)
+                sinjulia_row(p, v, y, out + static_cast<size_t>(y - y0) * stride);
+            break;
+    }
 }
 
 // Renders one full frame at the given animation frame index.

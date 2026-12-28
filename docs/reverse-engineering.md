@@ -20,7 +20,7 @@ strings.
 
 ## Findings
 
-### 1. The benchmark kernels are assembled at runtime
+### 1. Static method tables vs. `BenchAsm_*` micro-benchmark JIT
 
 The DLL exports nothing. Applying MSVC RTTI recovery to it surfaces classes such
 as:
@@ -33,16 +33,20 @@ as:
 .?AVBenchAsm_Inst_Oio@@
 ```
 
-i.e. a small x86 instruction encoder with REX / VEX / EVEX encodings. Together
-with the `CodeDump_*` keys (`CodeDump_RayTrace_%s_%05d.bin`,
-`CodeDump_NGFractal_%s_%c%03d.bin`, `CodeDump_MTMBW_%s_%s_%s_%03d.bin`, and the
-`*DumpCode` flags) this shows AIDA64 **generates** its benchmark kernels in
-memory for the detected CPU rather than shipping them as code.
+An initial scan assumed these runtime x86 instruction-encoder classes generated
+*all* `CodeDump_*` kernels at runtime. Direct cross-reference and descriptor-table
+disassembly of `aida_bench64.dll` (v4.7.931.8) later clarified the boundary:
 
-Consequence: there is no static `FP64 Ray-Trace` function to disassemble. The
-algorithm lives in C++ generator code, and recovering it means decompiling the
-generator — a much larger and more speculative job than re-implementing the
-documented workload. This project therefore re-implements, and calibrates.
+- **`BenchAsm_*` runtime generation** is used by `Bench_InstLat` / `Bench_NGInstLat`
+  (instruction latency/throughput micro-probes) and small address-patched sweeps
+  (`MTMBW` patches buffer VA/size immediates into copied code blocks).
+- **`RayTrace`, `NGFractal`, `NGAES`, `Hash2`, `NGQueen`, and `NGImage2D`** ship
+  **statically compiled machine-code kernels inside `.text`**, indexed by
+  `.data` descriptor tables containing `(name_va, code_start_va, code_end_va,
+  isa_flags, class_id)` (for example, `NGFractal` descriptors at `0xBCA600..0xBCFF80`,
+  `NGAES` at `0xBB8E20`). At measurement time, the framework `VirtualAlloc`s an
+  executable buffer, `memcpy`s `[code_start_va, code_end_va)` into it (emitting
+  that buffer when `*DumpCode=1`), and invokes it across worker threads.
 
 ### 2. Section entropy rules out packing
 
@@ -248,14 +252,21 @@ Two implementation notes carried into `src/`:
   scalar type once per frame (`PackedScene`).
 - MSVC only models `__m512` as a native 512-bit register when AVX-512 is part
   of the ISA baseline; under `/arch:AVX2` it splits every 512-bit value into two
-  256-bit halves and spills them, which cost roughly 3× on this kernel. The
-  AVX-512 kernel therefore lives in its own translation unit built with
-  `/arch:AVX512` (`src/raytrace_avx512.cpp`). It is *not* the default: even
-  with a native 512-bit baseline MSVC still splits 512-bit live ranges through
-  the stack and round-trips the mask logic through GPRs, which makes the wide
-  kernel 2–3× slower than the AVX2 one (see the README section on the ray-trace
-  dispatch), so `src/raytrace.cpp` selects the AVX2+FMA kernels unless
-  `CST_FORCE_AVX512=1` is set. Both paths produce bit-identical output.
+  256-bit halves and spills them. The AVX-512 kernel therefore lives in its own
+  translation unit built with `/arch:AVX512` (`src/raytrace_avx512.cpp`).
+- An earlier revision of `Tracer<V>` blended 11 vector fields inside the sphere
+  loop, ran `sqrt(max(disc, 0))` even when `disc < 0`, normalised `N` and `R`
+  before testing sky misses, and traced 1D horizontal strips without propagating
+  active-lane masks into recursive bounces—causing 127 ZMM stack spills under
+  MSVC and making AVX-512 slower than AVX2. Refactoring `src/raytrace_kernel.h`
+  to match AIDA64's **2D pixel tiles (`4x4` for `F16`, `4x2` for `F8`/`D8`,
+  `2x2` for `D4`) + `disc < 0` early-out before `vsqrt` + sky-miss early return
+  + deferred winning-sphere material gather + active-mask bounce propagation**
+  eliminated the ZMM spills: on the Ryzen 7 9800X3D (`tools/bench_kernels.cpp`,
+  1 thread), `F16` AVX-512 runs at **103.0 MRay/s vs. 53.7 MRay/s on `F8` AVX2
+  (+92%)** and `D8` AVX-512 runs at **51.3 MRay/s vs. 26.2 MRay/s on `D4` AVX2
+  (+96%)** with byte-identical output. `src/raytrace.cpp` therefore selects
+  AVX-512 automatically on CPUs with AVX-512F/DQ (`CST_NO_AVX512=1` forces AVX2).
 
 ## 8. The NGFractal kernels (confirmed from the code dumps)
 
@@ -292,12 +303,19 @@ Details that matter:
   constant 0x3F8015BF9217271A in the double classes.  The extent is multiplied by
   the zoom factor F = 1.0 per frame, so the rotation is the only animation and
   the per-frame work is constant.
-- **Plumbing.** Method entries are 48 bytes (name / code start / code end /
-  flags / class id); the class id drives a 0x31-entry jump table at 0x4A2608
-  which selects the init, per-frame prepare and advance functions.  The kernel
-  itself is memcpy'd into a 64 KiB executable buffer and called once per frame as
-  `kernel(&params, &scratch)`; a BMP writer then scales the count buffer and
-  writes it bottom-up as a 32 bpp BMP (`X64_<F|D|L>_M%03d_P%016I64X_F%04d.bmp`).
+- **Plumbing & multi-thread worker scheduling (`0x4a1da0`).** Method entries are
+  48 bytes (name / code start / code end / flags / class id); the class id
+  drives a 0x31-entry jump table at 0x4A2608 which selects the init, per-frame
+  prepare and advance functions. Every worker thread allocates its own full
+  `W x H` frame buffer, starts at `frame = worker_index`, renders **all `0..H-1`
+  rows of a complete frame**, and advances `frame += thread_count` per pass.
+  `Julia` and `Mandel` use 4-row 2D FMA3 tiles (`src/fractal_avx512.cpp` `4x16`
+  `f32` / `4x8` `f64` on AVX-512F, `src/fractal_kernel.h` `4x8` / `4x4` on
+  AVX2+FMA3) to hide FMA loop latency. `SinJulia` (`src/sinjulia_x87.asm`)
+  executes AIDA64's authentic 80-bit x87 extended-precision pipeline (`0x527f80`
+  `X87_fcomi_w/fscale`: setting x87 FCW `PC=11b`, widening parameters to
+  80-bit `REAL10`, evaluating `exp(im)` via `fldl2e + fist/fisub + f2xm1 + 2^k`
+  and `sin/cos(re)` via `fsincos`, and testing escapes with `fcomip`).
 
 ### Frame-dump comparison
 
@@ -584,8 +602,10 @@ per-stage rates; a wall-clock schedule gives each stage an equal window and
 the reported work is scaled by the stage count, so the harness's single
 `work/elapsed` division lands on that sum).
 
-- **NT stores everywhere a stage writes**, matching the `*_NT` variants
-  AIDA64 selects and keeping every write stage DRAM bound.
+- **NT stores on linear write stages** (`SWRandom`, `Rot180`, `Diff`,
+  `Pattern`, `Fill`, `Move`), matching the `*_NT` variants AIDA64 selects;
+  `Rot90` keeps cached 4x4 SSE tile stores (`_mm_storeu_si128`) and
+  `RGB2YUV`/`VP8YUV` write cached scalar byte planes.
 - **Read-only stages read through rings** (8x the image) whose reading window
   advances one image per pass, so a pass's data is always evicted before it
   comes around again - the DLL achieves the same effect by having a much
@@ -595,7 +615,9 @@ the reported work is scaled by the stage count, so the harness's single
   would stream 3x faster and stop resembling the reference.
 - **SWRandom** uses splitmix64 instead of the 4-tap polynomial recurrence, and
   **VP8YUV** shares the RGB2YUV kernel (its scale word is 1); pixel values are
-  not part of anyone's score and the self test pins the deterministic digest.
+  not part of anyone's score and `pw_pipeline_digest()` computes a
+  deterministic single-threaded fingerprint during `prepare()` (cross-checked in
+  `selftest_image`).
 - **HWRandom** is skipped, as the DLL does on hosts without a hardware RNG.
 - RGB2YUV/VP8YUV run scalar (AIDA64 uses AVX-512 VNNI there); they are the
   slowest stages relative to the reference (0.31x/0.33x).  The memory stages
@@ -620,10 +642,11 @@ Measured on the same host, 16 threads, `cst run photoworxx --seconds 15`:
 The port lands 11% above the reference sum on this host; the two totals are
 directly comparable at equal thread counts.
 
-`cst run photoworxx` needs at least one full stage cycle (10 x 0.3 s = 3 s);
-the default 15 s measurement covers five cycles, and the numbers above were
-taken with `--seconds 6..15`.  Shorter runs report fewer stages' rates in the
-numerator but still divide by the full elapsed time, so they read low.
+`PhotoWorxxBench::run_once` divides each call's budget (~0.25 s) into 10 equal
+mini-windows (~25 ms per stage) over immutable source buffers and disjoint
+64-byte-aligned worker destination slices, reporting `call_dt * sum_s(pixels_s / dt_s)`
+so every single-shot and 1-second sustained round directly measures the
+arithmetic sum of all 10 stage rates without 3-second stage-aliasing oscillation.
 
 ## 12. The NGAES kernels (CPU AES)
 
@@ -703,13 +726,15 @@ thread - and that a "frame" is one pass over a worker's own buffer.
 
 ### Alignment and deviations
 
-The port (`src/bench_crypto.cpp`) runs AES-256 in ECB over one 8 MiB source
-and destination pair per worker, uses the same round structure (round key
-broadcast + eight 512-bit AES instructions per round), keeps the AES-NI and
-scalar paths for CPUs without VAES, and reports the same
-`frames * size / 2^20 / second` figure in MiB/s.  `full_digest()` also
-decrypts the ciphertext and folds the round trip in, and the FIPS-197 C.3
-vectors pin both directions in `selftest_crypto`.
+The port (`src/bench_crypto.cpp` + `src/crypto_kernels_avx512.cpp`) runs AES-256
+in ECB over one 8 MiB source and destination pair per worker, dispatches
+512-bit EVEX `VAES-512` (compiled under `/arch:AVX512` in
+`crypto_kernels_avx512.cpp`, gated on `has_vaes512`), 256-bit VEX `VAES-256`
+(`VAES_YMM_8`, gated on `has_vaes` for AVX2+VAES CPUs without AVX-512),
+`AES-NI`, or scalar S-box tables, and reports `frames * size / 2^20 / second` in
+MiB/s. `full_digest()` hashes the canonical 8 MiB ciphertext (ISA-invariant) and
+also verifies an AES-NI decrypt round trip when `has_aes` is set; FIPS-197 C.3
+vectors and cross-ISA equivalence are verified in `selftest_crypto`.
 
 Measured on the Ryzen 7 9800X3D against the same host's DLL (auto variant,
 8 MiB per worker, auto method selection):
@@ -782,16 +807,16 @@ so all DLL figures here are 16-thread numbers.
 
 ### Alignment and deviations
 
-The port (`src/bench_crypto.cpp`) hashes independent 8 KiB messages, counts
-rounds, and reports `rounds * 8192 / 2^20 / second` in MiB/s, the same figure
-the DLL writes back.  `Hash2Digest`-style verification is served by
-`full_digest()` (one single-threaded 8 KiB message, decrypt-free but
-bit-exact).  Two Keccak-f[1600] implementations are kept: an unrolled scalar
-one and an AVX-512 one (state in five zmm rows: theta from `vpternlogq` +
-`vpermq`, rho+pi gathered with four `vpermi2q` nodes and `vprolvq`, chi as
-five `vpternlogq`).  The AVX-512 workload keeps **two messages in flight** per
-worker, the interleaving depth knob the DLL family exposes as `_1/_2/_4`,
-because a single chain is permutation-latency bound (~1430 cycles).
+The port (`src/bench_crypto.cpp` + `src/crypto_kernels_avx512.cpp`) hashes
+independent 8 KiB messages, counts rounds, and reports `rounds * 8192 / 2^20 /
+second` in MiB/s. `full_digest()` hashes two canonical 8 KiB messages on all
+ISAs so the reference fingerprint is ISA-invariant. Two Keccak-f[1600]
+implementations are kept: an unrolled scalar one in `bench_crypto.cpp` and a
+dedicated `/arch:AVX512` implementation in `crypto_kernels_avx512.cpp` (state in
+five zmm rows: theta from `vpternlogq` + `vpermq`, rho+pi gathered with four
+`vpermi2q` nodes and `vprolvq`, chi as five `vpternlogq`, safe masked 72-byte
+rate absorption). The AVX-512 workload keeps **two messages in flight** per
+worker, matching the interleaving depth knob the DLL family exposes.
 
 Measured on the Ryzen 7 9800X3D against the same host's DLL (SHA3-512 band,
 auto method; the DLL ran all 16 workers for every capture):
@@ -1064,7 +1089,7 @@ advances by 6 per chunk - one unit per permutation - which is directly
 observable in a capture: driven with `NGQueenSize = 8` the DLL completes a
 board every 8! = 40,320 checked positions (6,720 chunks) with exactly 92
 solutions, while a 16 x 16 run can never complete one (16! / 6 =
-3,491,317,114,880 chunks), so `NGQueenCompletedBoards` stays 0 and the rate is
+3,487,131,648,000 chunks), so `NGQueenCompletedBoards` stays 0 and the rate is
 the whole story.  `NGQueenNextCheckRank = 0` means no pruning at all: the GUI
 never sets it (the published CheckMate range, 2,930-20,751 MP/s over notebooks,
 and the 12,710 MP/s local GUI score match the unpruned kernel; the `ncr >= 2`

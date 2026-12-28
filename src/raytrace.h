@@ -1,13 +1,14 @@
 // Analytic SIMD ray tracer used by the FP32 / FP64 Ray-Trace benchmarks.
 //
-// The workload follows the shape of AIDA64's JIT ray-trace kernel (the
-// "Base512_AVX512F" code dump): every primary ray walks the whole primitive
-// list for the nearest hit, each point light fires a shadow ray that repeats
-// the same walk against the segment towards the light, surfaces are shaded
-// with Lambert plus a pow() Phong highlight, and one recursively traced
-// reflection ray is weighted by the surface's mirror term until the depth
-// budget runs out.  16-wide single precision and 8-wide double precision use
-// AVX-512 when the CPU has it; the AVX2 paths stay as the fallback.
+// The workload follows the shape of AIDA64's compiled ray-trace kernel (the
+// "Base512_AVX512F" code dump): coherent 2D pixel tiles walk the primitive
+// list for the nearest hit, each point light fires an early-exiting shadow ray
+// against the segment towards the light, surfaces are shaded with Lambert plus
+// a pow() Phong highlight, and one recursively traced reflection ray is
+// weighted by the surface's mirror term until the depth budget runs out.
+// 16-wide (4x4) single precision and 8-wide (4x2) double precision use AVX-512
+// automatically when the CPU has AVX-512F/DQ; the AVX2+FMA3 paths stay as the
+// fallback (or can be forced via CST_NO_AVX512=1).
 #pragma once
 
 #include <cstdint>
@@ -83,10 +84,9 @@ uint64_t trace_frame_jittered_f32(const Scene& scene, const Config& cfg, float* 
 const char* f64_method_name();
 const char* f32_method_name();
 
-// True when the wide AVX-512 kernels are selected (requires a CPU with
-// AVX-512 and CST_FORCE_AVX512=1).  The AVX2+FMA kernels are the default: the
-// wide instantiation is 2-3x slower under MSVC's 512-bit register allocation,
-// while the two paths produce bit-identical output (tools/verify_rt.cpp).
+// True when the wide AVX-512 kernels are selected (default on CPUs with
+// AVX-512F/DQ unless CST_NO_AVX512=1 or CST_FORCE_AVX2=1 is set).  The AVX2 and
+// AVX-512 paths produce bit-identical output (tools/bench_kernels.cpp).
 bool avx512_selected();
 
 } // namespace rt

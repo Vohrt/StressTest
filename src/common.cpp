@@ -41,25 +41,47 @@ std::string cpuid_brand() {
     while (!s.empty() && s.back() == ' ') s.pop_back();
     return s.empty() ? "unknown x86-64" : s;
 }
+
+int total_active_logical_processors() {
+    const WORD groups = GetActiveProcessorGroupCount();
+    int total = 0;
+    for (WORD g = 0; g < groups; ++g) {
+        total += static_cast<int>(GetActiveProcessorCount(g));
+    }
+    if (total > 0) return total;
+    SYSTEM_INFO si{};
+    GetNativeSystemInfo(&si);
+    return static_cast<int>(si.dwNumberOfProcessors);
+}
+
+struct AffinityGuard {
+    GROUP_AFFINITY prev{};
+    bool valid = false;
+
+    AffinityGuard() {
+        valid = GetThreadGroupAffinity(GetCurrentThread(), &prev) != 0;
+    }
+    ~AffinityGuard() {
+        if (valid) SetThreadGroupAffinity(GetCurrentThread(), &prev, nullptr);
+    }
+};
 #endif
 
 CpuInfo detect() {
     CpuInfo ci;
 #ifdef _WIN32
     ci.brand = cpuid_brand();
+    ci.logical_cores = total_active_logical_processors();
 
-    SYSTEM_INFO si{};
-    GetNativeSystemInfo(&si);
-    ci.logical_cores = static_cast<int>(si.dwNumberOfProcessors);
-
-    // Physical core count: one logical processor per (package, core) pair.
+    // Physical core count: one RelationProcessorCore record per physical core.
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (len) {
         std::vector<char> buf(len);
-        if (GetLogicalProcessorInformationEx(RelationProcessorCore,
-                                             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                                             &len)) {
+        if (GetLogicalProcessorInformationEx(
+                RelationProcessorCore,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &len)) {
             int cores = 0;
             for (DWORD off = 0; off < len;) {
                 auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
@@ -76,9 +98,10 @@ CpuInfo detect() {
     GetLogicalProcessorInformationEx(RelationCache, nullptr, &len);
     if (len) {
         std::vector<char> buf(len);
-        if (GetLogicalProcessorInformationEx(RelationCache,
-                                             reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
-                                             &len)) {
+        if (GetLogicalProcessorInformationEx(
+                RelationCache,
+                reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()),
+                &len)) {
             for (DWORD off = 0; off < len;) {
                 auto* e = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
                 if (e->Relationship == RelationCache) {
@@ -94,27 +117,41 @@ CpuInfo detect() {
     int regs[4] = {0, 0, 0, 0};
     __cpuid(regs, 0);
     const int max_basic = regs[0];
-    __cpuid(regs, 1);
-    ci.has_aes = (regs[2] & (1 << 25)) != 0;      // AES-NI
-    ci.has_sha_ni = (regs[2] & (1 << 29)) != 0;   // SHA extensions
-    const bool osxsave = (regs[2] & (1 << 27)) != 0;
-    const bool avx_hw = (regs[2] & (1 << 28)) != 0;
+    if (max_basic >= 1) {
+        __cpuid(regs, 1);
+        const uint32_t ecx1 = static_cast<uint32_t>(regs[2]);
+        ci.has_ssse3 = (ecx1 & (1u << 9)) != 0;
+        ci.has_sse42 = (ecx1 & (1u << 20)) != 0;
+        ci.has_aes = (ecx1 & (1u << 25)) != 0;
+        const bool osxsave = (ecx1 & (1u << 27)) != 0;
+        const bool avx_hw = (ecx1 & (1u << 28)) != 0;
+        const bool fma_hw = (ecx1 & (1u << 12)) != 0;
 
-    uint64_t xcr0 = 0;
-    if (osxsave) xcr0 = _xgetbv(0);
-    const bool ymm_ok = osxsave && ((xcr0 & 0x6) == 0x6);
-    const bool zmm_ok = osxsave && ((xcr0 & 0xE6) == 0xE6);
+        uint64_t xcr0 = 0;
+        if (osxsave) xcr0 = _xgetbv(0);
+        const bool ymm_ok = osxsave && ((xcr0 & 0x6u) == 0x6u);
+        const bool zmm_ok = osxsave && ((xcr0 & 0xE6u) == 0xE6u);
 
-    if (max_basic >= 7) {
-        __cpuidex(regs, 7, 0);
-        const bool avx2_hw = (regs[1] & (1 << 5)) != 0;
-        ci.has_avx2 = avx_hw && avx2_hw && ymm_ok;
-        ci.has_fma = avx_hw && ((regs[2] & (1 << 12)) != 0) && ymm_ok;
-        const bool f512 = (regs[1] & (1 << 16)) != 0;
-        ci.has_avx512f = f512 && zmm_ok;
-        ci.has_avx512dq = ci.has_avx512f && ((regs[1] & (1 << 17)) != 0);
-        ci.has_avx512vl = ci.has_avx512f && ((regs[2] & (1 << 31)) != 0);
-        ci.has_vaes = ci.has_avx2 && ((regs[2] & (1 << 9)) != 0);
+        ci.has_fma = avx_hw && fma_hw && ymm_ok;
+
+        if (max_basic >= 7) {
+            __cpuidex(regs, 7, 0);
+            const uint32_t ebx7 = static_cast<uint32_t>(regs[1]);
+            const uint32_t ecx7 = static_cast<uint32_t>(regs[2]);
+            const bool avx2_hw = (ebx7 & (1u << 5)) != 0;
+            ci.has_avx2 = avx_hw && avx2_hw && ymm_ok;
+            ci.has_sha_ni = (ebx7 & (1u << 29)) != 0;
+
+            const bool f512 = (ebx7 & (1u << 16)) != 0;
+            ci.has_avx512f = f512 && zmm_ok;
+            ci.has_avx512dq = ci.has_avx512f && ((ebx7 & (1u << 17)) != 0);
+            ci.has_avx512bw = ci.has_avx512f && ((ebx7 & (1u << 30)) != 0);
+            ci.has_avx512vl = ci.has_avx512f && ((ebx7 & (1u << 31)) != 0);
+
+            const bool vaes_hw = (ecx7 & (1u << 9)) != 0;
+            ci.has_vaes = ci.has_avx2 && ci.has_aes && vaes_hw;
+            ci.has_vaes512 = ci.has_avx512f && ci.has_vaes;
+        }
     }
 #else
     ci.brand = "unknown";
@@ -139,18 +176,25 @@ std::string CpuInfo::isa_summary() const {
     };
     if (has_avx512f) add("AVX-512F");
     if (has_avx512dq) add("AVX-512DQ");
+    if (has_avx512bw) add("AVX-512BW");
     if (has_avx512vl) add("AVX-512VL");
-    if (has_vaes) add("VAES");
+    if (has_vaes512) add("VAES-512");
+    else if (has_vaes) add("VAES");
     if (has_avx2) add("AVX2");
     if (has_fma) add("FMA3");
     if (has_aes) add("AES-NI");
     if (has_sha_ni) add("SHA-NI");
-    add("SSE4.2");
+    if (has_sse42) add("SSE4.2");
+    else if (has_ssse3) add("SSSE3");
+    else add("SSE2");
     return s;
 }
 
 void run_workers(int threads, const std::function<void(int)>& body) {
     if (threads <= 1) {
+#ifdef _WIN32
+        AffinityGuard guard;
+#endif
         body(0);
         return;
     }
@@ -177,8 +221,22 @@ void run_workers(int threads, const std::function<void(int)>& body) {
 
 void pin_thread_to_processor(int logical_index) {
 #ifdef _WIN32
-    if (logical_index < 0 || logical_index >= 64) return; // single-group case
-    SetThreadAffinityMask(GetCurrentThread(), DWORD_PTR(1) << logical_index);
+    if (logical_index < 0) return;
+    const WORD groups = GetActiveProcessorGroupCount();
+    int rem = logical_index;
+    for (WORD g = 0; g < groups; ++g) {
+        const int count = static_cast<int>(GetActiveProcessorCount(g));
+        if (rem < count) {
+            if (rem < 64) {
+                GROUP_AFFINITY ga{};
+                ga.Group = g;
+                ga.Mask = KAFFINITY(1) << rem;
+                SetThreadGroupAffinity(GetCurrentThread(), &ga, nullptr);
+            }
+            return;
+        }
+        rem -= count;
+    }
 #else
     (void)logical_index;
 #endif

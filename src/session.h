@@ -45,6 +45,7 @@ struct TestOutcome {
     double elapsed = 0.0;
     uint64_t reps = 0;
     double value = 0.0;           // throughput in `unit`, 0 when rejected
+    bool higher_is_better = true;
     double index = 0.0;           // AIDA64 index (calibrated or identity)
     bool calibrated = false;
     bool rejected = false;
@@ -110,11 +111,12 @@ struct SustainSummary {
     SustainVerdict verdict = SustainVerdict::Stable;
 };
 
-SustainSummary summarize_samples(std::vector<double> const& samples);
+SustainSummary summarize_samples(std::vector<double> const& samples,
+                                 bool higher_is_better = true);
 
 // The wording the CLI prints for a verdict (English).  The GUI has its own
 // Chinese text.
-const char* sustain_verdict_text(SustainVerdict verdict);
+const char* sustain_verdict_text(SustainVerdict verdict, bool higher_is_better = true);
 
 // Runs the session.  Returns a process-style exit code:
 //   0  ok

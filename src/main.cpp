@@ -18,6 +18,7 @@
 #include "reference.h"
 #include "session.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -79,41 +80,106 @@ void usage() {
         "which is how an unstable overclock shows up.\n");
 }
 
+bool parse_positive_double(const char* s, double& out) {
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    const double v = std::strtod(s, &end);
+    if (end == s || *end != '\0' || !std::isfinite(v) || !(v > 0.0)) return false;
+    out = v;
+    return true;
+}
+
+bool parse_nonneg_int(const char* s, int& out) {
+    if (!s || *s == '\0') return false;
+    char* end = nullptr;
+    const long v = std::strtol(s, &end, 10);
+    if (end == s || *end != '\0' || v < 0 || v > 65536) return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
 bool parse_args(int argc, char** argv, Options& o) {
     if (argc < 2) return false;
     o.command = argv[1];
     if (o.command == "list") {
         for (int i = 2; i < argc; ++i) {
-            if (std::string(argv[i]) == "--tsv") o.list_tsv = true;
+            if (std::string(argv[i]) == "--tsv") {
+                o.list_tsv = true;
+            } else {
+                std::fprintf(stderr, "error: unknown option %s for `cst list`\n", argv[i]);
+                return false;
+            }
         }
         return true;
     }
     if (o.command != "run") return false;
+    int start = 2;
     if (argc >= 3 && argv[2][0] != '-') {
         o.target = argv[2];
+        start = 3;
     }
-    for (int i = 2; i < argc; ++i) {
+    for (int i = start; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&](const char* name) -> const char* {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "error: %s requires a value\n", name);
-                std::exit(2);
+                return nullptr;
             }
             return argv[++i];
         };
-        if (a == "--mode") o.mode = next("--mode");
-        else if (a == "--seconds") o.seconds = std::atof(next("--seconds"));
-        else if (a == "--minutes") o.minutes = std::atof(next("--minutes"));
-        else if (a == "--threads") o.threads = std::atoi(next("--threads"));
-        else if (a == "--calibration") o.calibration_path = next("--calibration");
-        else if (a == "--reference") o.reference_path = next("--reference");
-        else if (a == "--accept-reference") o.accept_reference = true;
-        else if (a == "--no-verify") o.no_verify = true;
-        else if (a == "--csv") o.csv_path = next("--csv");
-        else if (a == "--emit-calibration") o.emit_calibration = next("--emit-calibration");
-        else if (a == "--quiet") o.quiet = true;
-        else if (a == "--target") o.target = next("--target");
-        else if (a[0] == '-') {
+        if (a == "--mode") {
+            const char* v = next("--mode");
+            if (!v) return false;
+            o.mode = v;
+            if (o.mode != "single" && o.mode != "sustained") {
+                std::fprintf(stderr, "error: --mode must be 'single' or 'sustained' (got '%s')\n", v);
+                return false;
+            }
+        } else if (a == "--seconds") {
+            const char* v = next("--seconds");
+            if (!v || !parse_positive_double(v, o.seconds)) {
+                if (v) std::fprintf(stderr, "error: --seconds must be a positive number (got '%s')\n", v);
+                return false;
+            }
+        } else if (a == "--minutes") {
+            const char* v = next("--minutes");
+            if (!v || !parse_positive_double(v, o.minutes)) {
+                if (v) std::fprintf(stderr, "error: --minutes must be a positive number (got '%s')\n", v);
+                return false;
+            }
+        } else if (a == "--threads") {
+            const char* v = next("--threads");
+            if (!v || !parse_nonneg_int(v, o.threads)) {
+                if (v) std::fprintf(stderr, "error: --threads must be a non-negative integer (got '%s')\n", v);
+                return false;
+            }
+        } else if (a == "--calibration") {
+            const char* v = next("--calibration");
+            if (!v) return false;
+            o.calibration_path = v;
+        } else if (a == "--reference") {
+            const char* v = next("--reference");
+            if (!v) return false;
+            o.reference_path = v;
+        } else if (a == "--accept-reference") {
+            o.accept_reference = true;
+        } else if (a == "--no-verify") {
+            o.no_verify = true;
+        } else if (a == "--csv") {
+            const char* v = next("--csv");
+            if (!v) return false;
+            o.csv_path = v;
+        } else if (a == "--emit-calibration") {
+            const char* v = next("--emit-calibration");
+            if (!v) return false;
+            o.emit_calibration = v;
+        } else if (a == "--quiet") {
+            o.quiet = true;
+        } else if (a == "--target") {
+            const char* v = next("--target");
+            if (!v) return false;
+            o.target = v;
+        } else if (a[0] == '-') {
             std::fprintf(stderr, "error: unknown option %s\n", a.c_str());
             return false;
         } else {

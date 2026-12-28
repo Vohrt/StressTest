@@ -5,10 +5,12 @@ zlib to decode the result, reporting the first size at which the compressor's
 output is not a valid zlib stream.
 """
 import os
+from pathlib import Path
 import subprocess
+import sys
 import zlib
 
-EXE = r"C:\Users\Voheart\source\repos\CpuStressTest\build\verify_compress.exe"
+EXE = str(Path(__file__).resolve().parents[1] / "build" / "verify_compress.exe")
 SIZES = [0, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 100, 127,
          128, 129, 255, 256, 257, 511, 1000, 4096, 20000, 100000]
 
@@ -34,3 +36,4 @@ for n in SIZES:
         break
 
 print("failures:", bad)
+sys.exit(1 if bad else 0)

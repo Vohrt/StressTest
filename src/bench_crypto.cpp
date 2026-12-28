@@ -25,11 +25,12 @@
 #include "bench_crypto.h"
 
 #include "common.h"
-
+#include "crypto_kernels.h"
 
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,8 +53,9 @@ namespace aes256 {
 constexpr size_t kBufferBytes = 8u << 20;   // 8 MiB shared buffer
 constexpr int    kRounds      = 14;         // AES-256: Nr = 14
 constexpr int    kRoundKeys   = kRounds + 1;
-constexpr size_t kUnroll      = 8;          // AES-NI: independent blocks in flight
-constexpr size_t kUnroll512   = 8;          // VAES-512: zmm in flight (16 blocks)
+constexpr size_t kUnroll      = 8;          // AES-NI: 8 xmm in flight (8 blocks, 128 B)
+constexpr size_t kUnroll256   = 8;          // VAES-256: 8 ymm in flight (16 blocks, 256 B)
+constexpr size_t kUnroll512   = 8;          // VAES-512: 8 zmm in flight (32 blocks, 512 B)
 
 // FIPS-197 figure 7 (S-box).
 const uint8_t kSbox[256] = {
@@ -215,29 +217,38 @@ void ecb_decrypt_ni(uint8_t* dst, const uint8_t* src, size_t n,
     }
 }
 
-// The variant AIDA64's automatic selection picks on a VAES CPU: eight zmm
-// registers (sixteen blocks, 512 bytes) per iteration with the round keys
-// broadcast from the 128-bit schedule - the dumped NGAES_VAES_EVEX_ZMM_16
-// kernel does vbroadcasti32x4 + vpxord + vaesenc over the same 512-byte step.
-void ecb_encrypt_vaes(uint8_t* dst, const uint8_t* src, size_t n,
-                      const __m128i rk[kRoundKeys]) {
+// 256-bit VEX VAES variant matching AIDA64's NGAES_VAES_YMM_8 family on CPUs
+// with AVX2 + VAES (e.g. Alder Lake / Raptor Lake / Zen 3+ without AVX-512):
+// eight ymm registers (16 blocks, 256 bytes) per iteration.
+void ecb_encrypt_vaes256(uint8_t* dst, const uint8_t* src, size_t n,
+                         const __m128i rk[kRoundKeys]) {
+    __m256i rk256[kRoundKeys];
+    for (int r = 0; r < kRoundKeys; ++r)
+        rk256[r] = _mm256_broadcastsi128_si256(rk[r]);
+
     size_t off = 0;
-    for (; off + kUnroll512 * 64 <= n; off += kUnroll512 * 64) {
-        __m512i v[kUnroll512];
-        for (size_t i = 0; i < kUnroll512; ++i)
-            v[i] = _mm512_loadu_si512(reinterpret_cast<const void*>(src + off + i * 64));
-        const __m512i key0 = _mm512_broadcast_i32x4(rk[0]);
-        for (size_t i = 0; i < kUnroll512; ++i) v[i] = _mm512_xor_si512(v[i], key0);
-        for (int r = 1; r < kRounds; ++r) {
-            const __m512i k = _mm512_broadcast_i32x4(rk[r]);
-            for (size_t i = 0; i < kUnroll512; ++i) v[i] = _mm512_aesenc_epi128(v[i], k);
-        }
-        const __m512i keyl = _mm512_broadcast_i32x4(rk[kRounds]);
-        for (size_t i = 0; i < kUnroll512; ++i) v[i] = _mm512_aesenclast_epi128(v[i], keyl);
-        for (size_t i = 0; i < kUnroll512; ++i)
-            _mm512_storeu_si512(reinterpret_cast<void*>(dst + off + i * 64), v[i]);
+    for (; off + kUnroll256 * 32 <= n; off += kUnroll256 * 32) {
+        __m256i v[kUnroll256];
+        for (size_t i = 0; i < kUnroll256; ++i)
+            v[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + off + i * 32));
+        for (size_t i = 0; i < kUnroll256; ++i) v[i] = _mm256_xor_si256(v[i], rk256[0]);
+        for (int r = 1; r < kRounds; ++r)
+            for (size_t i = 0; i < kUnroll256; ++i) v[i] = _mm256_aesenc_epi128(v[i], rk256[r]);
+        for (size_t i = 0; i < kUnroll256; ++i) v[i] = _mm256_aesenclast_epi128(v[i], rk256[kRounds]);
+        for (size_t i = 0; i < kUnroll256; ++i)
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + off + i * 32), v[i]);
     }
     if (off < n) ecb_encrypt_ni(dst + off, src + off, n - off, rk);
+}
+
+// 512-bit EVEX VAES variant compiled in crypto_kernels_avx512.cpp (/arch:AVX512):
+// eight zmm registers (32 blocks, 512 bytes) per iteration.
+void ecb_encrypt_vaes512(uint8_t* dst, const uint8_t* src, size_t n,
+                         const uint8_t rk_bytes[kRoundKeys * 16],
+                         const __m128i rk_ni[kRoundKeys]) {
+    const size_t n512 = n & ~static_cast<size_t>(kUnroll512 * 64 - 1);
+    if (n512 > 0) crypto_avx512::aes256_ecb_encrypt_vaes512(dst, src, n512, rk_bytes);
+    if (n512 < n) ecb_encrypt_ni(dst + n512, src + n512, n - n512, rk_ni);
 }
 
 // FIPS-197 appendix C.3 known-answer pair.
@@ -277,12 +288,12 @@ int self_test() {
     encrypt_block_scalar(kKatPlain, out, rk);
     if (std::memcmp(out, kKatCipher, 16) != 0) return kAesKatScalar;
 
-    __m128i rk_ni[kRoundKeys];
-    load_round_keys(rk, rk_ni);
-    encrypt_block_ni(kKatPlain, out, rk_ni);
-    if (std::memcmp(out, kKatCipher, 16) != 0) return kAesKatNi;
-
     if (cpu_info().has_aes) {
+        __m128i rk_ni[kRoundKeys];
+        load_round_keys(rk, rk_ni);
+        encrypt_block_ni(kKatPlain, out, rk_ni);
+        if (std::memcmp(out, kKatCipher, 16) != 0) return kAesKatNi;
+
         // FIPS-197 C.3 in the other direction, through the decrypt schedule.
         __m128i dk[kRoundKeys];
         make_dec_keys(rk_ni, dk);
@@ -290,8 +301,9 @@ int self_test() {
         ecb_decrypt_ni(back, kKatCipher, 16, dk);
         if (std::memcmp(back, kKatPlain, 16) != 0) return kAesKatDecNi;
 
-        // Every encryption path must produce the identical ciphertext.
-        constexpr size_t kN = 64u * 1024;   // whole blocks only, like the bench
+        // Every encryption path must produce the identical ciphertext,
+        // including tail blocks (< 512 B and < 256 B).
+        constexpr size_t kN = 64u * 1024 + 160;
         std::vector<uint8_t> a(kN), b(kN), c(kN);
         fill_template(a.data(), kN, 0x1234abcdull);
         ecb_encrypt_scalar(b.data(), a.data(), kN, rk);
@@ -299,8 +311,13 @@ int self_test() {
         if (std::memcmp(b.data(), c.data(), kN) != 0) return kAesCrossCheck;
         if (cpu_info().has_vaes) {
             std::vector<uint8_t> d(kN);
-            ecb_encrypt_vaes(d.data(), a.data(), kN, rk_ni);
+            ecb_encrypt_vaes256(d.data(), a.data(), kN, rk_ni);
             if (std::memcmp(b.data(), d.data(), kN) != 0) return kAesCrossCheck;
+        }
+        if (cpu_info().has_vaes512) {
+            std::vector<uint8_t> d512(kN);
+            ecb_encrypt_vaes512(d512.data(), a.data(), kN, rk, rk_ni);
+            if (std::memcmp(b.data(), d512.data(), kN) != 0) return kAesCrossCheck;
         }
     }
     return kAesOk;
@@ -340,6 +357,7 @@ public:
     void prepare(int threads) override {
         threads = std::max(1, threads);
         threads_ = threads;
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.clear();
         workers_.resize(static_cast<size_t>(threads));
         for (size_t k = 0; k < workers_.size(); ++k) {
@@ -348,10 +366,13 @@ public:
             w.dst.assign(aes256::kBufferBytes, 0);
             aes256::fill_template(w.src.data(), w.src.size(),
                                   0x43505453ull ^ (k * 0x9e3779b97f4a7c15ull));
+            w.have_tag = false;
+            w.expected_tag = 0;
         }
         aes256::expand_key_256(aes256::kKatKey, rk_);
         use_ni_ = cpu_info().has_aes;
-        use_vaes_ = use_ni_ && cpu_info().has_vaes;
+        use_vaes256_ = use_ni_ && cpu_info().has_vaes;
+        use_vaes512_ = use_ni_ && cpu_info().has_vaes512;
         if (use_ni_) aes256::load_round_keys(rk_, rk_ni_);
     }
 
@@ -367,6 +388,14 @@ public:
             ecb_encrypt(w.dst.data(), w.src.data(), aes256::kBufferBytes);
             bytes += static_cast<double>(aes256::kBufferBytes);
         } while (now_seconds() - t0 < min_seconds);
+
+        const uint64_t tag = spot_hash(w.dst.data(), w.dst.size());
+        if (!w.have_tag) {
+            w.expected_tag = tag;
+            w.have_tag = true;
+        } else if (tag != w.expected_tag) {
+            healthy_.store(false, std::memory_order_relaxed);
+        }
         return bytes;
     }
 
@@ -378,39 +407,58 @@ public:
         return h;
     }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
 
-    // Single-threaded pass over one buffer plus a decrypt round trip (on CPUs
-    // with AES-NI), so the reference does not depend on the thread count and a
-    // CPU that miscomputes any AES round lands on a different value.
+    // Single-threaded pass over one canonical buffer plus a decrypt round trip
+    // (on CPUs with AES-NI).  The returned hash is strictly the ciphertext hash
+    // so the reference fingerprint is ISA-invariant across scalar, AES-NI,
+    // VAES-256 and VAES-512, while any AES-NI decrypt mismatch inverts the hash.
     uint64_t full_digest() const override {
-        BenchAes* self = const_cast<BenchAes*>(this);
         std::vector<uint8_t> src(aes256::kBufferBytes), tmp(aes256::kBufferBytes);
         aes256::fill_template(src.data(), src.size(), 0x43505453ull);
-        self->ecb_encrypt(tmp.data(), src.data(), aes256::kBufferBytes);
-        uint64_t h = hash_bytes(tmp.data(), tmp.size(), 0xcbf29ce484222325ull);
-        if (self->use_ni_) {
+        ecb_encrypt(tmp.data(), src.data(), aes256::kBufferBytes);
+        const uint64_t h = hash_bytes(tmp.data(), tmp.size(), 0xcbf29ce484222325ull);
+        if (use_ni_) {
             std::vector<uint8_t> back(aes256::kBufferBytes);
             __m128i dk[aes256::kRoundKeys];
-            aes256::make_dec_keys(self->rk_ni_, dk);
+            aes256::make_dec_keys(rk_ni_, dk);
             aes256::ecb_decrypt_ni(back.data(), tmp.data(), aes256::kBufferBytes, dk);
-            h = hash_bytes(back.data(), back.size(), h);
+            if (std::memcmp(back.data(), src.data(), aes256::kBufferBytes) != 0) return ~h;
         }
-        return corrupt_if_testing(h);
+        return h;
     }
     bool has_full_digest() const override { return true; }
 
+    void release() override {
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
+
     std::string params() const override {
         std::string method = "scalar-sbox";
-        if (use_vaes_) method = "VAES-512 (16 blocks)";
-        else if (use_ni_) method = "AES-NI (8 blocks)";
+        if (use_vaes512_) method = "VAES-512 (32 blocks, 512 B/iter)";
+        else if (use_vaes256_) method = "VAES-256 (16 blocks, 256 B/iter)";
+        else if (use_ni_) method = "AES-NI (8 blocks, 128 B/iter)";
         return "AES-256, ECB, buffer=" +
                std::to_string(aes256::kBufferBytes >> 20) + " MiB/worker, rounds=14, method=" +
                method + "; AIDA64 NGAES figure = encryption MiB/s";
     }
 
 private:
+    static uint64_t spot_hash(const uint8_t* data, size_t n) {
+        constexpr size_t kSlice = 1024;
+        if (n <= kSlice * 4) return hash_bytes(data, n);
+        uint64_t h = 0xcbf29ce484222325ull;
+        h = hash_bytes(data, kSlice, h);
+        h = hash_bytes(data + ((n / 3) & ~size_t(63)), kSlice, h);
+        h = hash_bytes(data + (((2 * n) / 3) & ~size_t(63)), kSlice, h);
+        h = hash_bytes(data + n - kSlice, kSlice, h);
+        return h;
+    }
+
     void ecb_encrypt(uint8_t* dst, const uint8_t* src, size_t n) const {
-        if (use_vaes_) aes256::ecb_encrypt_vaes(dst, src, n, rk_ni_);
+        if (use_vaes512_) aes256::ecb_encrypt_vaes512(dst, src, n, rk_, rk_ni_);
+        else if (use_vaes256_) aes256::ecb_encrypt_vaes256(dst, src, n, rk_ni_);
         else if (use_ni_) aes256::ecb_encrypt_ni(dst, src, n, rk_ni_);
         else aes256::ecb_encrypt_scalar(dst, src, n, rk_);
     }
@@ -418,14 +466,18 @@ private:
     struct Worker {
         std::vector<uint8_t> src;   // fixed plaintext
         std::vector<uint8_t> dst;   // ciphertext of the last pass
+        uint64_t expected_tag = 0;
+        bool have_tag = false;
     };
 
     int threads_ = 1;
     std::vector<Worker> workers_;
+    std::atomic<bool> healthy_{true};
     uint8_t rk_[aes256::kRoundKeys * 16] = {0};
     __m128i rk_ni_[aes256::kRoundKeys];
     bool use_ni_ = false;
-    bool use_vaes_ = false;
+    bool use_vaes256_ = false;
+    bool use_vaes512_ = false;
 };
 
 // ===========================================================================
@@ -572,180 +624,16 @@ void keccakf1600(uint64_t st[25]) {
 }
 
 // ---------------------------------------------------------------------------
-// AVX-512 Keccak-f[1600]
+// AVX-512 Keccak-f[1600] (compiled in crypto_kernels_avx512.cpp under
+// /arch:AVX512 so 512-bit ZMM registers stay unsplit).
 // ---------------------------------------------------------------------------
-// One permutation at a time with the state in five zmm registers: register y
-// carries row y (lane x = state[x + 5y]).  theta is three ternlogs plus a
-// two-lane shuffle pair; rho+pi gathers row y' by having lane x' read register
-// x' lane (x'+3y') mod 5 (four vpermi2q nodes) and applies the per-lane
-// rotation amounts with vprolvq; chi is five more ternlogs.  That is the same
-// work split AIDA64's auto-selected AVX512VLBW_Zen4_* kernel performs, which
-// also drives the whole family at a single throughput point.
-static_assert(sizeof(__m512i) == 64, "zmm state assumption");
-
-alignas(64) const uint64_t kKecThetaM1[8] = {4, 0, 1, 2, 3, 5, 6, 7};
-alignas(64) const uint64_t kKecThetaP1[8] = {1, 2, 3, 4, 0, 5, 6, 7};
-alignas(64) const uint64_t kKecChi1[8] = {1, 2, 3, 4, 0, 5, 6, 7};
-alignas(64) const uint64_t kKecChi2[8] = {2, 3, 4, 0, 1, 5, 6, 7};
-alignas(64) const uint64_t kKecIdx01[5][8] = {
-    {0, 9, 0, 0, 0, 0, 0, 0},
-    {3, 12, 0, 0, 0, 0, 0, 0},
-    {1, 10, 0, 0, 0, 0, 0, 0},
-    {4, 8, 0, 0, 0, 0, 0, 0},
-    {2, 11, 0, 0, 0, 0, 0, 0},
-};
-alignas(64) const uint64_t kKecIdx23[5][8] = {
-    {0, 0, 2, 11, 0, 0, 0, 0},
-    {0, 0, 0, 9, 0, 0, 0, 0},
-    {0, 0, 3, 12, 0, 0, 0, 0},
-    {0, 0, 1, 10, 0, 0, 0, 0},
-    {0, 0, 4, 8, 0, 0, 0, 0},
-};
-alignas(64) const uint64_t kKecIdxJoin[8] = {0, 1, 10, 11, 0, 0, 0, 0};
-alignas(64) const uint64_t kKecIdxL4[5][8] = {
-    {0, 1, 2, 3, 12, 0, 0, 0},
-    {0, 1, 2, 3, 10, 0, 0, 0},
-    {0, 1, 2, 3, 8, 0, 0, 0},
-    {0, 1, 2, 3, 11, 0, 0, 0},
-    {0, 1, 2, 3, 9, 0, 0, 0},
-};
-// Rotation amount of lane x' of row y' (the b[x + 5y] rho offsets).
-alignas(64) const uint64_t kKecRot[5][8] = {
-    {0, 44, 43, 21, 14, 0, 0, 0},
-    {28, 20, 3, 45, 61, 0, 0, 0},
-    {1, 6, 25, 8, 18, 0, 0, 0},
-    {27, 36, 10, 15, 56, 0, 0, 0},
-    {62, 55, 39, 41, 2, 0, 0, 0},
-};
-
-inline void kec512_permute(__m512i r[5], uint64_t rc) {
-    const __m512i t1 = _mm512_ternarylogic_epi64(r[0], r[1], r[2], 0x96);
-    const __m512i t2 = _mm512_xor_si512(r[3], r[4]);
-    const __m512i c = _mm512_xor_si512(t1, t2);
-    const __m512i p1 = _mm512_permutexvar_epi64(_mm512_load_si512(kKecThetaP1),
-                                               _mm512_rol_epi64(c, 1));
-    const __m512i m1 = _mm512_permutexvar_epi64(_mm512_load_si512(kKecThetaM1), c);
-    const __m512i d = _mm512_xor_si512(p1, m1);
-    r[0] = _mm512_xor_si512(r[0], d);
-    r[1] = _mm512_xor_si512(r[1], d);
-    r[2] = _mm512_xor_si512(r[2], d);
-    r[3] = _mm512_xor_si512(r[3], d);
-    r[4] = _mm512_xor_si512(r[4], d);
-
-    __m512i b[5];
-    for (int y = 0; y < 5; ++y) {
-        const __m512i u01 =
-            _mm512_permutex2var_epi64(r[0], _mm512_load_si512(kKecIdx01[y]), r[1]);
-        const __m512i u23 =
-            _mm512_permutex2var_epi64(r[2], _mm512_load_si512(kKecIdx23[y]), r[3]);
-        const __m512i u =
-            _mm512_permutex2var_epi64(u01, _mm512_load_si512(kKecIdxJoin), u23);
-        const __m512i g =
-            _mm512_permutex2var_epi64(u, _mm512_load_si512(kKecIdxL4[y]), r[4]);
-        b[y] = _mm512_rolv_epi64(g, _mm512_load_si512(kKecRot[y]));
-    }
-
-    __m512i n[5];
-    const __m512i chi1 = _mm512_load_si512(kKecChi1);
-    const __m512i chi2 = _mm512_load_si512(kKecChi2);
-    for (int y = 0; y < 5; ++y) {
-        // chi: A'[x,y] = B[x,y] ^ ((~B[x+1,y]) & B[x+2,y]), all lanes inside
-        // the row register.
-        n[y] = _mm512_ternarylogic_epi64(b[y],
-                                         _mm512_permutexvar_epi64(chi1, b[y]),
-                                         _mm512_permutexvar_epi64(chi2, b[y]), 0xD2);
-    }
-    r[0] = _mm512_mask_xor_epi64(n[0], 0x01, n[0],
-                                  _mm512_set1_epi64(static_cast<int64_t>(rc)));
-    r[1] = n[1];
-    r[2] = n[2];
-    r[3] = n[3];
-    r[4] = n[4];
+inline void hash_avx512(const uint8_t* msg, size_t len, uint8_t out[kOutBytes]) {
+    crypto_avx512::sha3_512_avx512(msg, len, out);
 }
 
-constexpr uint64_t kRoundConstants24[24] = {
-    0x0000000000000001ull, 0x0000000000008082ull, 0x800000000000808aull, 0x8000000080008000ull,
-    0x000000000000808bull, 0x0000000080000001ull, 0x8000000080008081ull, 0x8000000000008009ull,
-    0x000000000000008aull, 0x0000000000000088ull, 0x0000000080008009ull, 0x000000008000000aull,
-    0x000000008000808bull, 0x800000000000008bull, 0x8000000000008089ull, 0x8000000000008003ull,
-    0x8000000000008002ull, 0x8000000000000080ull, 0x000000000000800aull, 0x800000008000000aull,
-    0x8000000080008081ull, 0x8000000000008080ull, 0x0000000080000001ull, 0x8000000080008008ull };
-
-void kec512_f1600(__m512i r[5]) {
-    for (int round = 0; round < 24; ++round) kec512_permute(r, kRoundConstants24[round]);
-}
-
-// Two independent sponges advanced together: each permutation's latency slots
-// are filled by the other one's work, the same interleaving-depth knob the
-// DLL's kernel family exposes (_1/_2/_4/_U suffixes).
-void kec512_f1600_x2(__m512i a[5], __m512i b[5]) {
-    for (int round = 0; round < 24; ++round) {
-        kec512_permute(a, kRoundConstants24[round]);
-        kec512_permute(b, kRoundConstants24[round]);
-    }
-}
-
-// The state's first 72 bytes are lanes 0..4 of rows 0 and 1: a 72-byte block
-// enters as one full-width xor plus one four-lane masked xor.
-inline void kec512_absorb72(__m512i r[5], const uint8_t* blk) {
-    r[0] = _mm512_xor_si512(r[0], _mm512_loadu_si512(blk));
-    r[1] = _mm512_mask_xor_epi64(r[1], 0x0F, r[1], _mm512_loadu_si512(blk + 40));
-}
-
-inline void kec512_squeeze(const __m512i r[5], uint8_t out[kOutBytes]) {
-    alignas(64) uint8_t state[128];
-    _mm512_store_si512(state, r[0]);
-    _mm512_store_si512(state + 64, r[1]);
-    std::memcpy(out, state, 40);           // lanes 0..4 of row 0
-    std::memcpy(out + 40, state + 64, 24); // lanes 0..2 of row 1
-}
-
-inline void kec512_pad_block(const uint8_t* msg, size_t rem, uint8_t blk[kRateBytes]) {
-    std::memset(blk, 0, kRateBytes);
-    if (rem) std::memcpy(blk, msg, rem);
-    blk[rem] = 0x06;
-    blk[kRateBytes - 1] |= 0x80;
-}
-
-void hash_avx512(const uint8_t* msg, size_t len, uint8_t out[kOutBytes]) {
-    __m512i r[5];
-    for (int y = 0; y < 5; ++y) r[y] = _mm512_setzero_si512();
-    size_t off = 0;
-    while (len - off >= kRateBytes) {
-        kec512_absorb72(r, msg + off);
-        kec512_f1600(r);
-        off += kRateBytes;
-    }
-    alignas(64) uint8_t blk[kRateBytes];
-    kec512_pad_block(msg + off, len - off, blk);
-    kec512_absorb72(r, blk);
-    kec512_f1600(r);
-    kec512_squeeze(r, out);
-}
-
-// Two 8 KiB messages hashed together, one sponge per message.
-void hash2_avx512(const uint8_t* msg0, const uint8_t* msg1, size_t len,
-                  uint8_t out0[kOutBytes], uint8_t out1[kOutBytes]) {
-    __m512i a[5], b[5];
-    for (int y = 0; y < 5; ++y) {
-        a[y] = _mm512_setzero_si512();
-        b[y] = _mm512_setzero_si512();
-    }
-    size_t off = 0;
-    while (len - off >= kRateBytes) {
-        kec512_absorb72(a, msg0 + off);
-        kec512_absorb72(b, msg1 + off);
-        kec512_f1600_x2(a, b);
-        off += kRateBytes;
-    }
-    alignas(64) uint8_t blk0[kRateBytes], blk1[kRateBytes];
-    kec512_pad_block(msg0 + off, len - off, blk0);
-    kec512_pad_block(msg1 + off, len - off, blk1);
-    kec512_absorb72(a, blk0);
-    kec512_absorb72(b, blk1);
-    kec512_f1600_x2(a, b);
-    kec512_squeeze(a, out0);
-    kec512_squeeze(b, out1);
+inline void hash2_avx512(const uint8_t* msg0, const uint8_t* msg1, size_t len,
+                         uint8_t out0[kOutBytes], uint8_t out1[kOutBytes]) {
+    crypto_avx512::sha3_512_x2_avx512(msg0, msg1, len, out0, out1);
 }
 
 // SHA3-512 of one message: pad10*1 with the SHA3 domain bits, absorb, squeeze.
@@ -921,6 +809,7 @@ public:
 
     void prepare(int threads) override {
         threads = std::max(1, threads);
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.clear();
         workers_.resize(static_cast<size_t>(threads));
         for (size_t i = 0; i < workers_.size(); ++i) {
@@ -933,6 +822,9 @@ public:
                               0xa55e0000ull + static_cast<uint64_t>(i) * 0x9e3779b97f4a7c15ull);
             std::memset(w.last, 0, sizeof(w.last));
             std::memset(w.last2, 0, sizeof(w.last2));
+            std::memset(w.expected, 0, sizeof(w.expected));
+            std::memset(w.expected2, 0, sizeof(w.expected2));
+            w.have_expected = false;
         }
         pair_ = cpu_info().has_avx512f;
     }
@@ -960,6 +852,17 @@ public:
                 bytes += static_cast<double>(sha3::kBlockBytes);
             }
         } while (now_seconds() - t0 < min_seconds);
+
+        if (!w.have_expected) {
+            std::memcpy(w.expected, w.last, sha3::kOutBytes);
+            if (pair_) std::memcpy(w.expected2, w.last2, sha3::kOutBytes);
+            w.have_expected = true;
+        } else {
+            if (std::memcmp(w.last, w.expected, sha3::kOutBytes) != 0 ||
+                (pair_ && std::memcmp(w.last2, w.expected2, sha3::kOutBytes) != 0)) {
+                healthy_.store(false, std::memory_order_relaxed);
+            }
+        }
         return bytes;
     }
 
@@ -972,25 +875,35 @@ public:
         return h;
     }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
 
+    // ISA-invariant reference fingerprint over two canonical 8 KiB messages,
+    // without touching per-worker state.
     uint64_t full_digest() const override {
-        BenchSha3* self = const_cast<BenchSha3*>(this);
-        self->prepare(1);
-        self->run_once(0, 1, 0.0);
-        if (self->workers_.empty()) return 0;
-        uint64_t h = hash_bytes(self->workers_[0].last, sha3::kOutBytes,
-                                0xcbf29ce484222325ull);
-        if (self->pair_) {
-            h = hash_bytes(self->workers_[0].last2, sha3::kOutBytes, h);
+        std::vector<uint8_t> m0(sha3::kBlockBytes), m1(sha3::kBlockBytes);
+        sha3::fill_buffer(m0.data(), m0.size(), 0x5eed0000ull);
+        sha3::fill_buffer(m1.data(), m1.size(), 0xa55e0000ull);
+        uint8_t out0[sha3::kOutBytes], out1[sha3::kOutBytes];
+        if (cpu_info().has_avx512f) {
+            sha3::hash2_avx512(m0.data(), m1.data(), sha3::kBlockBytes, out0, out1);
+        } else {
+            sha3::hash(m0.data(), sha3::kBlockBytes, out0);
+            sha3::hash(m1.data(), sha3::kBlockBytes, out1);
         }
-        return corrupt_if_testing(h);
+        uint64_t h = hash_bytes(out0, sha3::kOutBytes, 0xcbf29ce484222325ull);
+        h = hash_bytes(out1, sha3::kOutBytes, h);
+        return h;
     }
     bool has_full_digest() const override { return true; }
 
+    void release() override {
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
+
     std::string params() const override {
         return "SHA3-512 (FIPS 202), rate=72 B, 8 KiB message per round, method=" +
-               std::string(pair_ ? (cpu_info().has_avx512f ? "AVX-512 keccak-f1600, 2 messages"
-                                                           : "scalar keccak-f1600")
+               std::string(pair_ ? "AVX-512 keccak-f1600, 2 messages"
                                  : "scalar keccak-f1600") +
                " (AIDA64 auto-picks an AVX-512VL variant)";
     }
@@ -1001,8 +914,12 @@ private:
         std::vector<uint8_t> buf2;
         uint8_t last[sha3::kOutBytes] = {0};
         uint8_t last2[sha3::kOutBytes] = {0};
+        uint8_t expected[sha3::kOutBytes] = {0};
+        uint8_t expected2[sha3::kOutBytes] = {0};
+        bool have_expected = false;
     };
     std::vector<Worker> workers_;
+    std::atomic<bool> healthy_{true};
     bool pair_ = false;
 };
 
@@ -2079,6 +1996,7 @@ public:
 
     void prepare(int threads) override {
         threads = std::max(1, threads);
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.clear();
         workers_.resize(static_cast<size_t>(threads));
         for (size_t i = 0; i < workers_.size(); ++i) {
@@ -2089,6 +2007,9 @@ public:
             deflate::fill_ngpack_corpus(w.in.data(), w.in.size());
             w.out.reserve(kBufferBytes / 2 + 65536);
             w.def = std::unique_ptr<deflate::Deflator>(new deflate::Deflator());
+            w.expected_size = 0;
+            w.expected_tag = 0;
+            w.have_expected = false;
         }
     }
 
@@ -2105,6 +2026,14 @@ public:
         do {
             w.def->compress(w.in.data(), w.in.size(), w.out);
             bytes += static_cast<double>(w.in.size());
+            const uint64_t tag = spot_hash(w.out.data(), w.out.size());
+            if (!w.have_expected) {
+                w.expected_size = w.out.size();
+                w.expected_tag = tag;
+                w.have_expected = true;
+            } else if (w.out.size() != w.expected_size || tag != w.expected_tag) {
+                healthy_.store(false, std::memory_order_relaxed);
+            }
         } while (now_seconds() - t0 < min_seconds);
         return bytes;
     }
@@ -2115,18 +2044,25 @@ public:
         return h;
     }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
 
-    // Single-threaded re-compression for the reference.  DEFLATE is exact integer
-    // work, so a different compressed stream means a wrong encoder decision.
+    // Single-threaded re-compression for the reference without touching
+    // per-worker buffers.  DEFLATE is exact integer work, so a different
+    // compressed stream means a wrong encoder decision.
     uint64_t full_digest() const override {
-        BenchZlib* self = const_cast<BenchZlib*>(this);
-        self->prepare(1);
-        self->run_once(0, 1, 0.0);
-        if (self->workers_.empty()) return  0;
-        return  corrupt_if_testing(hash_bytes(self->workers_[0].out.data(), self->workers_[0].out.size(),
-                          0xcbf29ce484222325ull));
+        std::vector<uint8_t> in(kBufferBytes), out;
+        deflate::fill_ngpack_corpus(in.data(), in.size());
+        out.reserve(kBufferBytes / 2 + 65536);
+        deflate::Deflator def;
+        def.compress(in.data(), in.size(), out);
+        return hash_bytes(out.data(), out.size(), 0xcbf29ce484222325ull);
     }
     bool has_full_digest() const override { return true; }
+
+    void release() override {
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
 
     std::string params() const override {
         return "DEFLATE level=9 window=32 KiB chain=4096 lazy=258 nice=258 good=32, "
@@ -2136,12 +2072,27 @@ public:
     }
 
 private:
+    static uint64_t spot_hash(const uint8_t* data, size_t n) {
+        constexpr size_t kSlice = 4096;
+        if (n <= kSlice * 4) return hash_bytes(data, n);
+        uint64_t h = 0xcbf29ce484222325ull;
+        h = hash_bytes(data, kSlice, h);
+        h = hash_bytes(data + n / 3, kSlice, h);
+        h = hash_bytes(data + (2 * n) / 3, kSlice, h);
+        h = hash_bytes(data + n - kSlice, kSlice, h);   // includes Adler-32 trailer
+        return h;
+    }
+
     struct Worker {
         std::vector<uint8_t> in;
         std::vector<uint8_t> out;
         std::unique_ptr<deflate::Deflator> def;
+        size_t expected_size = 0;
+        uint64_t expected_tag = 0;
+        bool have_expected = false;
     };
     std::vector<Worker> workers_;
+    std::atomic<bool> healthy_{true};
 };
 
 // ===========================================================================

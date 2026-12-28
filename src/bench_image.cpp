@@ -522,15 +522,55 @@ void pw_move(uint32_t* dst, const uint32_t* src, size_t begin, size_t end) {
 // single stage's image; the window always advances by exactly one image per
 // pass, so the bytes touched per pass are unchanged.
 struct PwImages {
-    std::vector<uint32_t> a;        // 4096x3072, stride 4096 (written by stages)
-    std::vector<uint32_t> b;        // 4096x3072; the first 6.29 MP hold a 3072x2048 image
-    std::vector<uint32_t> c;        // 2048x2048, the Diff destination
-    std::vector<uint32_t> cold_ring;   // 3 x 4096x3072, Access source
-    std::vector<uint32_t> move_ring;   // 3 x 3072x2048, Move source
-    std::vector<uint8_t> y1;        // 3072x2048 luma
-    std::vector<uint8_t> y2;        // 3072x2048 luma
-    std::vector<uint8_t> u;         // 1536x1024 chroma
-    std::vector<uint8_t> v;         // 1536x1024 chroma
+    std::vector<uint32_t> src_a;       // immutable 4096x3072 input for read/transform stages
+    std::vector<uint32_t> src_b;       // immutable 4096x3072 input for Rot180/Diff/VP8YUV
+    std::vector<uint32_t> a;           // 4096x3072 destination (SWRandom/Rot180/Pattern/Fill)
+    std::vector<uint32_t> b;           // 4096x3072 destination (Rot90/Move)
+    std::vector<uint32_t> c;           // 2048x2048, the Diff destination
+    std::vector<uint32_t> cold_ring;   // 8 x 4096x3072, Access source
+    std::vector<uint32_t> move_ring;   // 8 x 3072x2048, Move source
+    std::vector<uint8_t> y1;           // 3072x2048 luma (RGB2YUV)
+    std::vector<uint8_t> y2;           // 3072x2048 luma (VP8YUV)
+    std::vector<uint8_t> u;            // 1536x1024 chroma (RGB2YUV)
+    std::vector<uint8_t> v;            // 1536x1024 chroma (RGB2YUV)
+    std::vector<uint8_t> u2;           // 1536x1024 chroma (VP8YUV)
+    std::vector<uint8_t> v2;           // 1536x1024 chroma (VP8YUV)
+
+    void init() {
+        src_a.assign(kPwMaxPixels, 0u);
+        src_b.assign(kPwMaxPixels, 0u);
+        a.assign(kPwMaxPixels, 0u);
+        b.assign(kPwMaxPixels, 0u);
+        c.assign(2048ull * 2048ull, 0u);
+        cold_ring.assign(kPwRingFactor * kPwMaxPixels, 0u);
+        move_ring.assign(kPwRingFactor * kPwMidPixels, 0u);
+        y1.assign(kPwMidPixels, 0);
+        y2.assign(kPwMidPixels, 0);
+        u.assign(1536ull * 1024ull, 0);
+        v.assign(1536ull * 1024ull, 0);
+        u2.assign(1536ull * 1024ull, 0);
+        v2.assign(1536ull * 1024ull, 0);
+        pw_swrandom(src_a.data(), 0, src_a.size(), kPwSeed);
+        pw_rot90(src_b.data(), src_a.data(), 4096, 2048, 0, 2048);
+        pw_swrandom(cold_ring.data(), 0, cold_ring.size(), kPwSeed ^ 0xC01DCAFEull);
+        pw_swrandom(move_ring.data(), 0, move_ring.size(), kPwSeed ^ 0x0C0FFEE0ull);
+    }
+
+    void clear() {
+        src_a.clear(); src_a.shrink_to_fit();
+        src_b.clear(); src_b.shrink_to_fit();
+        a.clear(); a.shrink_to_fit();
+        b.clear(); b.shrink_to_fit();
+        c.clear(); c.shrink_to_fit();
+        cold_ring.clear(); cold_ring.shrink_to_fit();
+        move_ring.clear(); move_ring.shrink_to_fit();
+        y1.clear(); y1.shrink_to_fit();
+        y2.clear(); y2.shrink_to_fit();
+        u.clear(); u.shrink_to_fit();
+        v.clear(); v.shrink_to_fit();
+        u2.clear(); u2.shrink_to_fit();
+        v2.clear(); v2.shrink_to_fit();
+    }
 };
 
 struct PwWorkerState {
@@ -549,51 +589,53 @@ inline std::pair<size_t, size_t> pw_split(size_t count, int worker, int threads,
     return {a, b};
 }
 
-// Runs one full-image pass of `stage` on worker `slot`'s slice and returns the
-// number of pixels that slice covers (the stage's X*Y divided by the number of
-// workers, up to rounding).
+// Runs one full-image pass of `stage` on worker `slot`'s disjoint slice and
+// returns the number of pixels that slice covers.  Read inputs come from
+// immutable `src_a` / `src_b` / `cold_ring` / `move_ring`, and write slices are
+// 16-pixel (64-byte cache line) aligned, so concurrent workers never race even
+// across stage transitions.
 size_t pw_stage_slice(int stage, int slot, int threads, PwImages& img, PwWorkerState& ws) {
     switch (stage) {
     case 0: {   // SWRandom: fill image `a`
-        const auto band = pw_split(kPwMaxPixels, slot, threads, 8);
+        const auto band = pw_split(kPwMaxPixels, slot, threads, 16);
         pw_swrandom(img.a.data(), band.first, band.second, kPwSeed + static_cast<uint64_t>(slot));
         return band.second - band.first;
     }
-    case 1: {   // Rot90: rows of `a` (stride 4096) -> `b` (3072 rows x 2048)
-        const auto band = pw_split(2048, slot, threads, 8);
-        pw_rot90(img.b.data(), img.a.data(), 4096, 2048, static_cast<int>(band.first),
+    case 1: {   // Rot90: rows of `src_a` (stride 4096) -> `b` (3072 rows x 2048)
+        const auto band = pw_split(2048, slot, threads, 16);
+        pw_rot90(img.b.data(), img.src_a.data(), 4096, 2048, static_cast<int>(band.first),
                  static_cast<int>(band.second));
         return (band.second - band.first) * 3072u;
     }
-    case 2: {   // Rot180: `b` -> first 6.29 MP of `a`
-        const auto band = pw_split(kPwMidPixels, slot, threads, 8);
-        pw_rot180(img.a.data(), img.b.data(), kPwMidPixels, band.first, band.second);
+    case 2: {   // Rot180: `src_b` -> first 6.29 MP of `a`
+        const auto band = pw_split(kPwMidPixels, slot, threads, 16);
+        pw_rot180(img.a.data(), img.src_b.data(), kPwMidPixels, band.first, band.second);
         return band.second - band.first;
     }
-    case 3: {   // Diff: `a`, `b` -> `c` over 2048x2048
-        const auto band = pw_split(2048ull * 2048ull, slot, threads, 8);
-        pw_diff(img.c.data(), img.a.data(), img.b.data(), band.first, band.second);
+    case 3: {   // Diff: `src_a`, `src_b` -> `c` over 2048x2048
+        const auto band = pw_split(2048ull * 2048ull, slot, threads, 16);
+        pw_diff(img.c.data(), img.src_a.data(), img.src_b.data(), band.first, band.second);
         return band.second - band.first;
     }
-    case 4: {   // RGB2YUV: `a` -> `y1`/`u`/`v` over 3072x2048
-        const auto band = pw_split(2048, slot, threads, 8);
-        pw_rgb2yuv(img.a.data(), img.y1.data(), img.u.data(), img.v.data(), 3072, 2048,
+    case 4: {   // RGB2YUV: `src_a` -> `y1`/`u`/`v` over 3072x2048
+        const auto band = pw_split(2048, slot, threads, 16);
+        pw_rgb2yuv(img.src_a.data(), img.y1.data(), img.u.data(), img.v.data(), 3072, 2048,
                    static_cast<int>(band.first), static_cast<int>(band.second));
         return (band.second - band.first) * 3072u;
     }
-    case 5: {   // VP8YUV: `b` -> `y2`/`u`/`v` over 3072x2048
-        const auto band = pw_split(2048, slot, threads, 8);
-        pw_rgb2yuv(img.b.data(), img.y2.data(), img.u.data(), img.v.data(), 3072, 2048,
+    case 5: {   // VP8YUV: `src_b` -> `y2`/`u2`/`v2` over 3072x2048
+        const auto band = pw_split(2048, slot, threads, 16);
+        pw_rgb2yuv(img.src_b.data(), img.y2.data(), img.u2.data(), img.v2.data(), 3072, 2048,
                    static_cast<int>(band.first), static_cast<int>(band.second));
         return (band.second - band.first) * 3072u;
     }
     case 6: {   // Pattern: gradient into `a` over 4096x3072
-        const auto band = pw_split(3072, slot, threads, 8);
+        const auto band = pw_split(3072, slot, threads, 16);
         pw_pattern(img.a.data(), 4096, static_cast<int>(band.first), static_cast<int>(band.second));
         return (band.second - band.first) * 4096u;
     }
     case 7: {   // Access: linear read of the cold ring window
-        const auto band = pw_split(kPwMaxPixels, slot, threads, 8);
+        const auto band = pw_split(kPwMaxPixels, slot, threads, 16);
         const size_t len = band.second - band.first;
         const size_t ring = img.cold_ring.size();
         size_t at = ws.access_pos + band.first;
@@ -610,12 +652,12 @@ size_t pw_stage_slice(int stage, int slot, int threads, PwImages& img, PwWorkerS
         return len;
     }
     case 8: {   // Fill: zero `a`
-        const auto band = pw_split(kPwMaxPixels, slot, threads, 8);
+        const auto band = pw_split(kPwMaxPixels, slot, threads, 16);
         pw_fill(img.a.data(), band.first, band.second);
         return band.second - band.first;
     }
     default: {  // 9: Move: cold ring window -> `b` over 3072x2048
-        const auto band = pw_split(kPwMidPixels, slot, threads, 8);
+        const auto band = pw_split(kPwMidPixels, slot, threads, 16);
         const size_t len = band.second - band.first;
         const size_t ring = img.move_ring.size();
         size_t at = ws.move_pos + band.first;
@@ -705,85 +747,68 @@ public:
     void prepare(int threads) override {
         threads = std::max(1, threads);
         threads_ = threads;
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.assign(static_cast<size_t>(threads), PwWorkerState{});
-        images_.a.assign(kPwMaxPixels, 0u);
-        images_.b.assign(kPwMaxPixels, 0u);
-        images_.c.assign(2048ull * 2048ull, 0u);
-        images_.cold_ring.assign(kPwRingFactor * kPwMaxPixels, 0u);
-        images_.move_ring.assign(kPwRingFactor * kPwMidPixels, 0u);
-        images_.y1.assign(kPwMidPixels, 0);
-        images_.y2.assign(kPwMidPixels, 0);
-        images_.u.assign(1536ull * 1024ull, 0);
-        images_.v.assign(1536ull * 1024ull, 0);
-        // The read-only rings are written exactly once; every pass afterwards
-        // reads a fresh window, so the rest of the cycle always evicts it.
-        pw_swrandom(images_.cold_ring.data(), 0, images_.cold_ring.size(), kPwSeed ^ 0xC01DCAFEull);
-        pw_swrandom(images_.move_ring.data(), 0, images_.move_ring.size(), kPwSeed ^ 0x0C0FFEE0ull);
-        origin_.store(0.0);
-        for (auto& counter : stage_pixels_) counter.store(0, std::memory_order_relaxed);
-        printed_ = false;
-        // One deterministic single-threaded pass: it produces the reference
-        // fingerprint and seeds every buffer the timed stages will touch.
+        images_.init();
+        // Precompute a fast 64x4 Diff+YUV mini-check reference so each worker
+        // can verify its ALU/SIMD execution path at the end of run_once().
+        expected_probe_ = probe_digest();
         digest_ = pw_pipeline_digest(images_);
     }
 
-    // A call spends up to its budget on the stages the wall-clock schedule
-    // selects, running whole image passes over this worker's slice.  Work is
-    // reported as slice pixels times the stage count, so the harness's
-    // total_work / elapsed division yields the sum of the per-stage rates.
+    // Runs all 10 stages in equal mini-windows within each run_once() call and
+    // attributes exact per-stage rate sums (T_call * sum_s(pixels_s / dt_s)) so
+    // every 0.25 s call and every 1.0 s sustained round measures the true
+    // arithmetic sum of the 10 stage rates without 3-second stage oscillation.
     double run_once(int worker, int thread_count, double min_seconds) override {
         if (workers_.empty()) prepare(thread_count);
         const size_t slot = clamp_slot(worker, workers_.size());
         PwWorkerState& ws = workers_[slot];
-        const double now = now_seconds();
-        double expected = 0.0;
-        origin_.compare_exchange_strong(expected, now);
-        const double origin = origin_.load();
-        const double call_end = now + std::max(0.0, min_seconds);
-        double work = 0.0;
-        for (;;) {
-            const double t = now_seconds();
-            if (t >= call_end) break;
-            const long long tick = static_cast<long long>((t - origin) / kPwStageSeconds);
-            const int stage = static_cast<int>(((tick % kPwStageCount) + kPwStageCount) % kPwStageCount);
-            const size_t pixels = pw_stage_slice(stage, static_cast<int>(slot), threads_, images_, ws);
-            stage_pixels_[stage].fetch_add(pixels, std::memory_order_relaxed);
-            work += static_cast<double>(pixels) * kPwStageCount;
-        }
-        return work;
-    }
 
-    // Fingerprint of the deterministic digest pass; it cannot change while the
-    // timed workers keep running (they never touch the digest), and it does
-    // not depend on the worker count.
-    uint64_t digest() const override {
-        // The harness calls this after the first round; report the per-stage
-        // rates once so they can be compared with the DLL's per-stage result
-        // tags.  Each stage owns 1/kPwStageCount of the wall clock, so its rate
-        // is (pixels / elapsed) * kPwStageCount.
-        if (!printed_ && !workers_.empty()) {
-            printed_ = true;
-            const double elapsed = now_seconds() - origin_.load();
-            if (elapsed > 0.0) {
-                double sum = 0.0;
-                std::printf("  per-stage rates (elapsed %.3f s, %d threads):\n",
-                            elapsed, threads_);
-                for (int i = 0; i < kPwStageCount; ++i) {
-                    const double pixels = static_cast<double>(
-                        stage_pixels_[static_cast<size_t>(i)].load(std::memory_order_relaxed));
-                    const double rate = pixels * kPwStageCount / elapsed / 1e6;
-                    sum += rate;
-                    std::printf("    %-8s %10.1f MPixel/s\n", kPwStages[i].name, rate);
-                }
-                std::printf("    %-8s %10.1f MPixel/s\n", "sum", sum);
+        const double stage_budget = std::max(0.0, min_seconds) / static_cast<double>(kPwStageCount);
+        const double t_call0 = now_seconds();
+        double sum_stage_rates = 0.0;
+
+        for (int stage = 0; stage < kPwStageCount; ++stage) {
+            const double ts0 = now_seconds();
+            size_t stage_px = 0;
+            do {
+                stage_px += pw_stage_slice(stage, static_cast<int>(slot), threads_, images_, ws);
+            } while (now_seconds() - ts0 < stage_budget);
+            const double dt = now_seconds() - ts0;
+            if (dt > 0.0) {
+                sum_stage_rates += static_cast<double>(stage_px) / dt;
             }
         }
-        return digest_;
-    }
-    bool has_digest() const override { return true; }
+        const double t_call1 = now_seconds();
+        const double call_dt = t_call1 - t_call0;
 
-    uint64_t full_digest() const override { return corrupt_if_testing(digest_); }
+        if (probe_digest() != expected_probe_) {
+            healthy_.store(false, std::memory_order_relaxed);
+        }
+
+        if (call_dt <= 0.0) return 0.0;
+        return call_dt * sum_stage_rates;
+    }
+
+    uint64_t digest() const override { return digest_; }
+    bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
+
+    // Genuinely re-executes the 10-stage pipeline after measurement into a
+    // dedicated verification buffer set so post-stress corruption is caught.
+    uint64_t full_digest() const override {
+        PwImages verify_imgs;
+        verify_imgs.init();
+        return pw_pipeline_digest(verify_imgs);
+    }
     bool has_full_digest() const override { return true; }
+
+    void release() override {
+        images_.clear();
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
 
     std::string params() const override {
         std::string s = "AIDA64 NGImage2D stages:";
@@ -796,18 +821,32 @@ public:
             s += std::to_string(kPwStages[i].h);
             s += ')';
         }
-        s += "; work = stage pixels x 10 so the score is the AIDA64 sum of rates";
+        s += "; score = sum of the 10 per-stage rates";
         return s;
     }
 
 private:
+    static uint64_t probe_digest() {
+        constexpr int W = 32, H = 8;
+        uint32_t a[W * H], b[W * H], c[W * H];
+        uint8_t yp[W * H], up[(W / 2) * (H / 2)], vp[(W / 2) * (H / 2)];
+        pw_pattern(a, W, 0, H);
+        pw_rot180(b, a, W * H, 0, W * H);
+        pw_diff(c, a, b, 0, W * H);
+        pw_rgb2yuv(c, yp, up, vp, W, H, 0, H);
+        uint64_t h = hash_bytes(c, sizeof(c));
+        h = hash_bytes(yp, sizeof(yp), h);
+        h = hash_bytes(up, sizeof(up), h);
+        h = hash_bytes(vp, sizeof(vp), h);
+        return h;
+    }
+
     int threads_ = 1;
     PwImages images_;
     std::vector<PwWorkerState> workers_;
-    std::atomic<double> origin_{0.0};
     uint64_t digest_ = 0;
-    mutable std::atomic<uint64_t> stage_pixels_[kPwStageCount] = {};
-    mutable bool printed_ = false;
+    uint64_t expected_probe_ = 0;
+    std::atomic<bool> healthy_{true};
 };
 
 // ===========================================================================
@@ -975,8 +1014,12 @@ public:
 
     void prepare(int threads) override {
         threads = std::max(1, threads);
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.clear();
         workers_.resize(static_cast<size_t>(threads));
+        if (expected_solsum_ == 0) {
+            expected_solsum_ = queen_simd_pass().solsum;
+        }
     }
 
     // One call == one pass over the full 10! permutation space ("a board").
@@ -991,12 +1034,13 @@ public:
         w.positions += p.positions;
         w.solutions += p.solutions;
         w.digest_value = p.solsum;   // 724 solutions, same sum on every pass
+        if (p.positions != kQueenPerms10 || p.solutions != kQueenSolutions10 ||
+            p.solsum != expected_solsum_) {
+            healthy_.store(false, std::memory_order_relaxed);
+        }
         return static_cast<double>(p.positions);
     }
 
-    // Fingerprint of the last pass's solution set.  Every pass finds the same
-    // 724 boards, so this is identical in every repetition and across workers;
-    // the harness re-checks it after every round.
     uint64_t digest() const override {
         uint64_t h = 0x717565656eull;   // "queen"
         for (const QueenWorker& w : workers_) {
@@ -1005,16 +1049,19 @@ public:
         return h;
     }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
 
-    // The whole point of this workload is the solution set, so worker 0's
-    // fingerprint is the reference value: a correct 10x10 pass finds exactly
-    // 724 solutions with a fixed order-independent sum.
     uint64_t full_digest() const override {
-        if (workers_.empty()) return  0;
-        return  corrupt_if_testing(hash_bytes(&workers_[0].digest_value, sizeof(workers_[0].digest_value),
-                          0x717565656eull));
+        const QueenPass p = queen_simd_pass();
+        uint64_t v = p.solsum ^ (p.solutions == kQueenSolutions10 ? 0ull : ~0ull);
+        return hash_bytes(&v, sizeof(v), 0x717565656eull);
     }
     bool has_full_digest() const override { return true; }
+
+    void release() override {
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
 
     std::string params() const override {
         return "10x10 board, all 10! = " + std::to_string(kQueenPerms10) +
@@ -1027,6 +1074,8 @@ public:
 
 private:
     std::vector<QueenWorker> workers_;
+    uint64_t expected_solsum_ = 0;
+    std::atomic<bool> healthy_{true};
 };
 
 // ===========================================================================
@@ -1045,7 +1094,7 @@ private:
 // The accounting is directly observable: driven with NGQueenSize = 8 the DLL
 // completes a board every 8! = 40,320 checked positions (6,720 chunks) with
 // exactly 92 solutions, and a 16x16 run can never complete a board (16! / 6 =
-// 3,491,317,114,880 chunks), which is why the DLL reports
+// 3,487,131,648,000 chunks), which is why the DLL reports
 // NGQueenCompletedBoards = 0 for this test.  The GUI prints this rate in MP/s
 // (12.2-12.7 GPos/s on this host at 16 threads).
 //
@@ -1470,12 +1519,19 @@ public:
 
     void prepare(int threads) override {
         threads = std::max(1, threads);
+        healthy_.store(true, std::memory_order_relaxed);
         workers_.clear();
         workers_.resize(static_cast<size_t>(threads));
         const uint64_t slice = Chase::kChunks / static_cast<uint64_t>(workers_.size());
         for (size_t k = 0; k < workers_.size(); ++k) {
             workers_[k].chase.seek(slice * k);
         }
+        Chase probe;
+        probe.seek(0);
+        probe.enable_digest();
+        expected_probe_sols_ = 0;
+        probe.run_chunks(64, expected_probe_sols_);
+        expected_probe_digest_ = probe.digest();
     }
 
     double run_once(int worker, int thread_count, double min_seconds) override {
@@ -1489,6 +1545,16 @@ public:
             work += w.chase.run_chunks(1u << 13, sols);
             w.solutions += sols;
         } while (now_seconds() - t0 < min_seconds);
+
+        // Quick 64-chunk per-core verification probe (< 3 us once per call).
+        Chase probe;
+        probe.seek(0);
+        probe.enable_digest();
+        uint64_t psols = 0;
+        probe.run_chunks(64, psols);
+        if (probe.digest() != expected_probe_digest_ || psols != expected_probe_sols_) {
+            healthy_.store(false, std::memory_order_relaxed);
+        }
         return static_cast<double>(work);
     }
 
@@ -1503,6 +1569,7 @@ public:
         return h;
     }
     bool has_digest() const override { return true; }
+    bool workers_healthy() const override { return healthy_.load(std::memory_order_relaxed); }
 
     // The first 2^18 chunks from the start of the space, single-threaded.
     uint64_t full_digest() const override {
@@ -1512,9 +1579,14 @@ public:
         uint64_t sols = 0;
         c.run_chunks(1u << 18, sols);
         const uint64_t pair[2] = {c.digest(), sols};
-        return corrupt_if_testing(hash_bytes(pair, sizeof(pair), 0x636865636b6d6174ull));
+        return hash_bytes(pair, sizeof(pair), 0x636865636b6d6174ull);
     }
     bool has_full_digest() const override { return true; }
+
+    void release() override {
+        workers_.clear();
+        workers_.shrink_to_fit();
+    }
 
     std::string params() const override {
         return "16x16 board, factoradic enumeration of the complete 16! permutation "
@@ -1525,6 +1597,9 @@ public:
 
 private:
     std::vector<CheckMateWorker> workers_;
+    uint64_t expected_probe_digest_ = 0;
+    uint64_t expected_probe_sols_ = 0;
+    std::atomic<bool> healthy_{true};
 };
 
 // ===========================================================================
@@ -1912,17 +1987,7 @@ int verify_image_kernels() {
         // single-threaded passes must produce the same fingerprint.
         {
             PwImages imgs;
-            imgs.a.assign(kPwMaxPixels, 0u);
-            imgs.b.assign(kPwMaxPixels, 0u);
-            imgs.c.assign(2048ull * 2048ull, 0u);
-            imgs.cold_ring.assign(kPwRingFactor * kPwMaxPixels, 0u);
-            imgs.move_ring.assign(kPwRingFactor * kPwMidPixels, 0u);
-            imgs.y1.assign(kPwMidPixels, 0);
-            imgs.y2.assign(kPwMidPixels, 0);
-            imgs.u.assign(1536ull * 1024ull, 0);
-            imgs.v.assign(1536ull * 1024ull, 0);
-            pw_swrandom(imgs.cold_ring.data(), 0, imgs.cold_ring.size(), kPwSeed ^ 0xC01DCAFEull);
-            pw_swrandom(imgs.move_ring.data(), 0, imgs.move_ring.size(), kPwSeed ^ 0x0C0FFEE0ull);
+            imgs.init();
             double t0 = now_seconds();
             const uint64_t h1 = pw_pipeline_digest(imgs);
             const double pass_seconds = now_seconds() - t0;

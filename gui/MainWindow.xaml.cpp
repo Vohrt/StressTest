@@ -103,8 +103,16 @@ double number_or(double value, double fallback)
 
 // The verdict of a sustained run in the GUI's language; the CLI prints its own
 // English text (cst::sustain_verdict_text).
-const wchar_t* verdict_text(cst::SustainVerdict verdict)
+const wchar_t* verdict_text(cst::SustainVerdict verdict, bool higher_is_better)
 {
+    if (!higher_is_better) {
+        switch (verdict) {
+        case cst::SustainVerdict::Throttling: return L"降频/延迟劣化";
+        case cst::SustainVerdict::MildDecay: return L"轻微劣化";
+        case cst::SustainVerdict::Increasing: return L"下降（异常）";
+        default: return L"稳定";
+        }
+    }
     switch (verdict) {
     case cst::SustainVerdict::Throttling: return L"降频";
     case cst::SustainVerdict::MildDecay: return L"轻微衰减";
@@ -115,13 +123,13 @@ const wchar_t* verdict_text(cst::SustainVerdict verdict)
 
 // "（波动 ±0.6%，漂移 -0.26%，稳定）" appended to a sustained run's status.
 // Empty for a single measurement: fewer than three samples have no drift story.
-std::wstring sustain_suffix(std::vector<double> const& samples)
+std::wstring sustain_suffix(std::vector<double> const& samples, bool higher_is_better)
 {
-    const cst::SustainSummary s = cst::summarize_samples(samples);
+    const cst::SustainSummary s = cst::summarize_samples(samples, higher_is_better);
     if (!s.enough) return {};
     wchar_t buffer[160];
     swprintf_s(buffer, L"（波动 ±%.1f%%，漂移 %+.2f%%，%s）", s.sd_percent, s.drift_percent,
-               verdict_text(s.verdict));
+               verdict_text(s.verdict, higher_is_better));
     return buffer;
 }
 
@@ -129,7 +137,7 @@ std::wstring sustain_suffix(std::vector<double> const& samples)
 // numbers the log prints (mean, p5/p95) are reachable without scrolling it.
 std::wstring sustain_tooltip(cst::TestOutcome const& outcome)
 {
-    const cst::SustainSummary s = cst::summarize_samples(outcome.samples);
+    const cst::SustainSummary s = cst::summarize_samples(outcome.samples, outcome.higher_is_better);
     if (!s.enough) return {};
     wchar_t buffer[256];
     swprintf_s(buffer,
@@ -139,7 +147,8 @@ std::wstring sustain_tooltip(cst::TestOutcome const& outcome)
                to_hstring(outcome.unit).c_str(), s.sd_percent,
                to_hstring(cst::format_value(s.p5, outcome.unit)).c_str(),
                to_hstring(cst::format_value(s.p95, outcome.unit)).c_str(),
-               to_hstring(outcome.unit).c_str(), s.drift_percent, verdict_text(s.verdict));
+               to_hstring(outcome.unit).c_str(), s.drift_percent,
+               verdict_text(s.verdict, outcome.higher_is_better));
     return buffer;
 }
 
@@ -318,9 +327,10 @@ void MainWindow::build_test_rows()
         const size_t position = rows_.size();
         line.Tapped([this, position](IInspectable const&,
                                      Microsoft::UI::Xaml::Input::TappedRoutedEventArgs const& e) {
+            if (running_.load()) return;
             if (position >= rows_.size()) return;
             TestRow& row = rows_[position];
-            if (!row.check) return;
+            if (!row.check || !row.check.IsEnabled()) return;
             // Taps that landed on the check box itself are handled by the box.
             auto source = e.OriginalSource().try_as<DependencyObject>();
             if (source && is_within(source, row.check)) return;
@@ -617,7 +627,7 @@ void MainWindow::on_result(cst::TestOutcome const& outcome)
                 // The sustained verdict goes right next to the row it belongs
                 // to; the log pane keeps the full report.
                 row.status.Text((outcome.has_full_digest ? L"✓ 校验通过" : L"✓ 完成") +
-                                sustain_suffix(outcome.samples));
+                                sustain_suffix(outcome.samples, outcome.higher_is_better));
                 const std::wstring tip = sustain_tooltip(outcome);
                 if (!tip.empty()) {
                     ToolTipService::SetToolTip(row.status, box_value(hstring(tip)));
@@ -724,6 +734,9 @@ void MainWindow::set_running(bool running)
     SecondsBox().IsEnabled(!running && !sustained);
     MinutesBox().IsEnabled(!running && sustained);
     CsvPathBox().IsEnabled(!running && is_checked(CsvCheck()));
+    for (TestRow& row : rows_) {
+        if (row.check) row.check.IsEnabled(!running);
+    }
 }
 
 void MainWindow::update_progress(double value)
@@ -745,7 +758,12 @@ void MainWindow::append_log(std::string const& text)
     // without limit.  Old text goes first, so the newest output stays visible.
     constexpr size_t kLimit = 1u << 20;
     if (log_buffer_.size() > kLimit) {
-        log_buffer_.erase(0, log_buffer_.size() - kLimit / 2);
+        size_t cut = log_buffer_.size() - kLimit / 2;
+        while (cut < log_buffer_.size() &&
+               (static_cast<unsigned char>(log_buffer_[cut]) & 0xC0u) == 0x80u) {
+            ++cut;
+        }
+        log_buffer_.erase(0, cut);
         log_buffer_.insert(0, "... (earlier output trimmed) ...\n");
     }
     LogText().Text(to_hstring(log_buffer_));

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
@@ -117,12 +118,11 @@ MeasureResult measure(Benchmark* bench, const RunConfig& cfg) {
 
     bench->prepare(threads);
 
-    // std::atomic<double> has no fetch_add, and each round is only written by
-    // the workers once at its end, so a small mutex per round is contention-free
-    // in practice while keeping every worker's contribution exact.
     struct RoundAccum {
         double work = 0.0;
         uint64_t reps = 0;
+        double t_end = 0.0;
+        bool valid = false;
         std::mutex mu;
     };
     std::vector<RoundAccum> accum(static_cast<size_t>(round_count));
@@ -137,9 +137,27 @@ MeasureResult measure(Benchmark* bench, const RunConfig& cfg) {
     std::atomic<bool> stop{false};
     std::atomic<bool> cancel_seen{false};
 
+    // Phase barrier across all workers at the end of every round so that:
+    //  1. Each round's work is divided by its actual elapsed wall-clock window
+    //     (eliminating round-0 overshoot spikes on coarse passes like ZLib), and
+    //  2. bench->digest() and bench->workers_healthy() are inspected while all
+    //     workers are quiescent (zero cross-thread buffer races).
+    std::mutex barrier_mu;
+    std::condition_variable barrier_cv;
+    int barrier_arrived = 0;
+    int barrier_gen = 0;
+    double round_start = t_start;
+    bool all_rounds_done = false;
+
     auto worker = [&](int worker_index) {
-        for (int r = 0; r < round_count && !stop.load(); ++r) {
-            const double round_end = t_start + (r + 1) * round_len;
+        for (int r = 0; r < round_count; ++r) {
+            double round_end = 0.0;
+            {
+                std::lock_guard<std::mutex> lock(barrier_mu);
+                if (all_rounds_done || stop.load()) break;
+                round_end = std::min(t_start + duration, round_start + round_len);
+            }
+
             double local_work = 0.0;
             uint64_t local_reps = 0;
             for (;;) {
@@ -155,60 +173,79 @@ MeasureResult measure(Benchmark* bench, const RunConfig& cfg) {
                     break;
                 }
             }
-            // Check the digest after every round: if the workload stops doing
-            // real work this catches it within a second instead of at the end.
-            if (bench->has_digest() && worker_index == 0) {
-                const uint64_t d = bench->digest();
-                if (r == 0) {
-                    result.digest = d;
-                    result.digest_ok = (d != 0);
-                } else if (d != result.digest) {
-                    result.digest_ok = false;
-                }
-            }
+
             RoundAccum& a = accum[static_cast<size_t>(r)];
             {
                 std::lock_guard<std::mutex> lock(a.mu);
                 a.work += local_work;
                 a.reps += local_reps;
             }
-            if (worker_index == 0 && g_hooks && g_hooks->round) {
-                g_hooks->round(r + 1, round_count);
+
+            // Synchronize all workers at the end of round `r`.
+            std::unique_lock<std::mutex> lock(barrier_mu);
+            const int my_gen = barrier_gen;
+            if (++barrier_arrived == threads) {
+                const double now = now_seconds();
+                a.t_end = now - t_start;
+                a.valid = (a.reps > 0);
+                round_start = now;
+
+                if (!bench->workers_healthy()) {
+                    result.digest_ok = false;
+                }
+                if (bench->has_digest() && a.valid) {
+                    const uint64_t d = bench->digest();
+                    if (result.digest == 0 && r == 0) {
+                        result.digest = d;
+                        if (d == 0) result.digest_ok = false;
+                    } else if (d != result.digest) {
+                        result.digest_ok = false;
+                    }
+                }
+                if (g_hooks && g_hooks->round) {
+                    g_hooks->round(r + 1, round_count);
+                }
+                if (stop.load() || (now - t_start) >= duration - 1e-4) {
+                    all_rounds_done = true;
+                }
+                barrier_arrived = 0;
+                ++barrier_gen;
+                lock.unlock();
+                barrier_cv.notify_all();
+            } else {
+                barrier_cv.wait(lock, [&] { return barrier_gen != my_gen; });
             }
+            if (all_rounds_done || stop.load()) break;
         }
     };
 
     run_workers(threads, worker);
     const double elapsed = now_seconds() - t_start;
 
-    // Attribute each round's work to the time that round actually took.  The
-    // final round ends when the last worker finished rather than at its nominal
-    // boundary, and the first `round_count` rounds never sum to more than the
-    // previous ones, so this stays monotonic.
+    // Attribute each completed round's work to the actual wall-clock window
+    // measured at the round barrier.
     result.rounds.clear();
     double prev_end = 0.0;
     for (int r = 0; r < round_count; ++r) {
         const RoundAccum& a = accum[static_cast<size_t>(r)];
-        const double nominal = std::min((r + 1) * round_len, elapsed);
-        const double t_end = std::max(prev_end, nominal);
+        if (!a.valid) break;
+        const double t_end = std::max(prev_end, a.t_end);
         const double len = std::max(1e-9, t_end - prev_end);
         RoundSample s;
-        s.index = r;
+        s.index = static_cast<int>(result.rounds.size());
         s.t_end = t_end;
         s.work = a.work;
         s.reps = a.reps;
         s.value = info.per_unit ? (len * scale / (a.work > 0.0 ? a.work : 1.0))
-                                             : (a.work * scale / len);
+                                : (a.work * scale / len);
         result.rounds.push_back(s);
         result.total_work += a.work;
-        result.total_reps += s.reps;
+        result.total_reps += a.reps;
         prev_end = t_end;
     }
-    result.elapsed = elapsed;
+    result.elapsed = prev_end > 0.0 ? prev_end : elapsed;
     result.cancelled = cancel_seen.load();
 
-    // A cancelled run is discarded: the observed rounds cover less than the
-    // requested duration, so the figure would not be comparable.
     return result;
 }
 
@@ -255,9 +292,11 @@ Score score_for(const BenchInfo& info, const MeasureResult& m, const Calibration
 }
 
 void report(Benchmark* bench, const RunConfig& cfg, const MeasureResult& m,
-            const Calibration& cal, bool sustained, const ReferenceCheck& ref) {
+            bool in_run_ok, const Calibration& cal, bool sustained,
+            const ReferenceCheck& ref) {
     const BenchInfo info = bench->info();
-    const Score score = score_for(info, m, cal, m.digest_ok, ref);
+    const bool effective_digest_ok = cfg.no_verify ? true : in_run_ok;
+    const Score score = score_for(info, m, cal, effective_digest_ok, ref);
     const double value = score.value;
     const double index = score.index;
     const auto [scale, found] = cal.scale_for(info.test);
@@ -298,18 +337,27 @@ void report(Benchmark* bench, const RunConfig& cfg, const MeasureResult& m,
         } else if (ref.status == ReferenceCheck::Status::ParamsChanged) {
             emit("                  (not comparable; re-record with --accept-reference)\n");
         }
+        if (!in_run_ok) {
+            if (cfg.no_verify) {
+                emit("  in-run check  : FAILED - output changed across repetitions (waived by --no-verify)\n");
+            } else {
+                emit("  in-run check  : FAILED - worker output changed across repetitions (score forced to 0)\n");
+            }
+        }
     }
     if (bench->has_digest() && !bench->has_full_digest()) {
         emitf("  output digest : %016llx  [%s]\n",
               static_cast<unsigned long long>(m.digest),
-              m.digest_ok ? "identical in every repetition" : "CHANGED - result unstable!");
+              in_run_ok ? "identical in every repetition"
+                        : (cfg.no_verify ? "CHANGED (waived by --no-verify)"
+                                         : "CHANGED - result unstable! (score forced to 0)"));
     }
 
     if (sustained) {
         std::vector<double> vals;
         vals.reserve(m.rounds.size());
         for (const auto& r : m.rounds) vals.push_back(r.value);
-        const SustainSummary s = summarize_samples(vals);
+        const SustainSummary s = summarize_samples(vals, info.higher_is_better);
         if (s.enough) {
             emit("  --- sustained ---\n");
             emitf("  samples       : %zu\n", s.count);
@@ -323,7 +371,7 @@ void report(Benchmark* bench, const RunConfig& cfg, const MeasureResult& m,
                   format_value(s.p95, info.unit).c_str());
             emitf("  first/last 1/3: %s -> %s (%+.2f%% drift)\n", format_value(s.head, info.unit).c_str(),
                   format_value(s.tail, info.unit).c_str(), s.drift_percent);
-            emitf("  verdict       : %s\n", sustain_verdict_text(s.verdict));
+            emitf("  verdict       : %s\n", sustain_verdict_text(s.verdict, info.higher_is_better));
         }
     }
 }
@@ -369,7 +417,7 @@ std::string format_value(double v, const std::string& unit) {
     return buf;
 }
 
-SustainSummary summarize_samples(std::vector<double> const& samples) {
+SustainSummary summarize_samples(std::vector<double> const& samples, bool higher_is_better) {
     SustainSummary s;
     if (samples.size() < 3) return s;
 
@@ -402,13 +450,29 @@ SustainSummary summarize_samples(std::vector<double> const& samples) {
     s.head = head;
     s.tail = tail;
     s.drift_percent = head > 0.0 ? (tail - head) / head * 100.0 : 0.0;
-    if (s.drift_percent <= -5.0) s.verdict = SustainVerdict::Throttling;
-    else if (s.drift_percent <= -2.0) s.verdict = SustainVerdict::MildDecay;
-    else if (s.drift_percent >= 5.0) s.verdict = SustainVerdict::Increasing;
+    if (higher_is_better) {
+        if (s.drift_percent <= -5.0) s.verdict = SustainVerdict::Throttling;
+        else if (s.drift_percent <= -2.0) s.verdict = SustainVerdict::MildDecay;
+        else if (s.drift_percent >= 5.0) s.verdict = SustainVerdict::Increasing;
+    } else {
+        // For inverse metrics like memory latency (ns), rising values indicate
+        // performance degradation / throttling.
+        if (s.drift_percent >= 5.0) s.verdict = SustainVerdict::Throttling;
+        else if (s.drift_percent >= 2.0) s.verdict = SustainVerdict::MildDecay;
+        else if (s.drift_percent <= -5.0) s.verdict = SustainVerdict::Increasing;
+    }
     return s;
 }
 
-const char* sustain_verdict_text(SustainVerdict verdict) {
+const char* sustain_verdict_text(SustainVerdict verdict, bool higher_is_better) {
+    if (!higher_is_better) {
+        switch (verdict) {
+        case SustainVerdict::Throttling: return "THROTTLING (latency rises over the run)";
+        case SustainVerdict::MildDecay: return "mild latency rise";
+        case SustainVerdict::Increasing: return "improving (latency falls: check background load)";
+        default: return "stable";
+        }
+    }
     switch (verdict) {
     case SustainVerdict::Throttling: return "THROTTLING (throughput falls over the run)";
     case SustainVerdict::MildDecay: return "mild decay";
@@ -496,37 +560,59 @@ int run_session(const RunConfig& cfg, const SessionHooks& hooks) {
         if (hooks.begin) hooks.begin(info.test, info.label);
         const MeasureResult m = measure(b, cfg);
         if (m.cancelled) {
+            b->release();
             stopped = true;
             break;
         }
 
+        const bool in_run_ok = m.digest_ok && b->workers_healthy();
+        const bool effective_digest_ok = cfg.no_verify ? true : in_run_ok;
+        const std::string bench_params = b->params();
+        const bool has_full = b->has_full_digest();
+        uint64_t final_digest = m.digest;
+
         // Compare the workload's reference fingerprint with the recorded one.
+        // corrupt_if_testing() is applied only at verification time, never when
+        // recording a golden reference.
         ReferenceCheck ref;
-        if (b->has_full_digest()) {
-            const uint64_t d = b->full_digest();
-            ref = refs.check(info.test, b->params(), d);
-            if (cfg.no_verify) {
-                ref.waived = ref.status != ReferenceCheck::Status::Ok;
-                ref.status = ReferenceCheck::Status::Ok;
-            }
+        if (has_full) {
+            const uint64_t raw_full = b->full_digest();
             if (cfg.accept_reference) {
                 ReferenceEntry e;
-                e.params = b->params();
+                e.params = bench_params;
                 e.build = build_id();
-                e.digest = d;
+                e.digest = raw_full;
                 refs.record(info.test, e);
-                ref.expected = d;
-                ref.actual = d;
+                ref.expected = raw_full;
+                ref.actual = raw_full;
                 ref.status = ReferenceCheck::Status::Ok;
+                final_digest = raw_full;
+            } else {
+                const uint64_t checked = corrupt_if_testing(raw_full);
+                ref = refs.check(info.test, bench_params, checked);
+                if (cfg.no_verify) {
+                    ref.waived = ref.status != ReferenceCheck::Status::Ok;
+                    ref.status = ReferenceCheck::Status::Ok;
+                }
+                final_digest = checked;
             }
         }
 
-        report(b, cfg, m, cal, sustained, ref);
-        const Score score = score_for(info, m, cal, m.digest_ok, ref);
+        report(b, cfg, m, in_run_ok, cal, sustained, ref);
+        b->release();
+
+        const Score score = score_for(info, m, cal, effective_digest_ok, ref);
         if (score.rejected) ++rejected;
         if (!cfg.csv_path.empty()) {
             std::string path = cfg.csv_path;
-            if (targets.size() > 1) path = info.test + "-" + cfg.csv_path;
+            if (targets.size() > 1) {
+                const size_t sep = path.find_last_of("/\\");
+                if (sep == std::string::npos) {
+                    path = info.test + "-" + path;
+                } else {
+                    path = path.substr(0, sep + 1) + info.test + "-" + path.substr(sep + 1);
+                }
+            }
             write_csv(path, b, m);
         }
         flush_log();
@@ -536,22 +622,23 @@ int run_session(const RunConfig& cfg, const SessionHooks& hooks) {
             o.id = info.test;
             o.label = info.label;
             o.unit = info.unit;
-            o.params = b->params();
+            o.params = bench_params;
             o.threads = m.threads;
             o.elapsed = m.elapsed;
             o.reps = m.total_reps;
             o.value = score.value;
+            o.higher_is_better = info.higher_is_better;
             o.index = score.index;
             o.calibrated = score.calibrated;
             o.rejected = score.rejected;
-            o.has_full_digest = b->has_full_digest();
-            o.digest = o.has_full_digest ? b->full_digest() : m.digest;
+            o.has_full_digest = has_full;
+            o.digest = final_digest;
             o.reference_digest = ref.expected;
             o.reference_missing = (ref.status == ReferenceCheck::Status::Missing);
             o.reference_mismatch = (ref.status == ReferenceCheck::Status::Mismatch);
             o.reference_params_changed = (ref.status == ReferenceCheck::Status::ParamsChanged);
             o.reference_build_differs = ref.build_differs;
-            o.digest_unstable = !m.digest_ok;
+            o.digest_unstable = !effective_digest_ok;
             o.verification = describe_reference(ref);
             for (const auto& r : m.rounds) o.samples.push_back(r.value);
             hooks.result(o);

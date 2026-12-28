@@ -1,0 +1,96 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  bench_memory: the Memory workloads - Memory Read / Write / Copy / Latency.
+
+    mem_kernels.h          the kernel interface shared by both ISA builds
+    mem_kernels_avx512.cpp the 512-bit kernels, compiled /arch:AVX512
+    bench_memory.{h,cpp}   the four Benchmark implementations and the CPUID
+                           dispatch into the AVX-512 kernels
+
+  mem_kernels_avx512.cpp overrides the ISA per file; it is only entered after
+  the CPUID check, so the binary still runs on CPUs without AVX-512.
+
+  The self-test selftest_memory links this library and calls
+  cst::verify_memory_kernels() - it no longer recompiles bench_memory.cpp or
+  the AVX-512 translation unit.
+-->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{7C3F2A18-5B44-4E0A-9D21-3B6F5A8C000B}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <RootNamespace>CpuStressTest</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0</WindowsTargetPlatformVersion>
+    <ProjectName>bench_memory</ProjectName>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>true</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'" Label="Configuration">
+    <ConfigurationType>StaticLibrary</ConfigurationType>
+    <UseDebugLibraries>false</UseDebugLibraries>
+    <PlatformToolset>v145</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+
+  <ImportGroup Label="PropertySheets">
+    <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props"
+            Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')"
+            Label="LocalAppDataPlatform" />
+  </ImportGroup>
+
+  <Import Project="$(MSBuildThisFileDirectory)CppSettings.props" />
+
+  <PropertyGroup>
+    <OutDir Condition="'$(Configuration)' == 'Release'">$(RepoRoot)build\lib\</OutDir>
+    <OutDir Condition="'$(Configuration)' == 'Debug'">$(RepoRoot)build\lib\debug\</OutDir>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
+  </ItemDefinitionGroup>
+
+  <ItemGroup Label="Core">
+    <ProjectReference Include="cst_core.vcxproj">
+      <Project>{7C3F2A18-5B44-4E0A-9D21-3B6F5A8C0006}</Project>
+    </ProjectReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClCompile Include="..\src\bench_memory.cpp" />
+    <ClCompile Include="..\src\mem_kernels_avx512.cpp">
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions512</EnableEnhancedInstructionSet>
+    </ClCompile>
+  </ItemGroup>
+
+  <ItemGroup>
+    <ClInclude Include="..\src\bench_memory.h" />
+    <ClInclude Include="..\src\mem_kernels.h" />
+  </ItemGroup>
+
+  <ItemGroup>
+  </ItemGroup>
+
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

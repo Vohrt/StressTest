@@ -1,7 +1,10 @@
 """Generate reference zlib streams with Python's zlib (the same library AIDA64
 pins, 1.2.5-compatible format) and write them as a C array for the inflate
 conformance test."""
+from pathlib import Path
 import zlib
+
+OUT_PATH = Path(__file__).resolve().parent / "zlib_ref.h"
 
 CASES = [
     ("empty", b""),
@@ -40,8 +43,7 @@ lines.append("};")
 lines.append("static const size_t kZlibRefCount = %d;" % len(CASES))
 lines.append("")
 
-open(r"C:\Users\Voheart\source\repos\CpuStressTest\tools\zlib_ref.h", "w",
-     encoding="utf-8", newline="").write("\n".join(lines))
+OUT_PATH.write_text("\n".join(lines), encoding="utf-8", newline="\n")
 print("wrote tools/zlib_ref.h with", len(CASES), "cases")
 for name, plain in CASES:
     print(f"  {name:10s} plain={len(plain):7d} compressed={len(zlib.compress(plain, 6)):7d}")
