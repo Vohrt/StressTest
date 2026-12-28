@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show runner environment
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (Test-Path $vswhere) {
+            & $vswhere -all -prerelease -products * -property installationPath
+            & $vswhere -all -prerelease -products * -property catalog_productDisplayVersion
+          }
+
+      - name: Build Release (x64)
+        shell: pwsh
+        run: .\build.ps1 -Configuration Release
+
+      - name: Run module self-tests
+        shell: pwsh
+        run: |
+          .\build\selftest_crypto.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_crypto failed: $LASTEXITCODE" }
+          .\build\selftest_image.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_image failed: $LASTEXITCODE" }
+          .\build\selftest_memory.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_memory failed: $LASTEXITCODE" }
+
+      - name: CLI smoke & reference verification
+        shell: pwsh
+        run: |
+          cmd /c "build\cst.exe list"
+          if ($LASTEXITCODE -ne 0) { throw "cst list failed: $LASTEXITCODE" }
+          cmd /c "build\cst.exe run queen,checkmate,aes,sha3,julia,mandel,sinjulia,f32ray,f64ray,photoworxx,zlib,memlat --seconds 0.5 --quiet"
+          if ($LASTEXITCODE -ne 0) { throw "cst verification run failed: $LASTEXITCODE" }
+          cmd /c "set CST_TEST_CORRUPT=1&& build\cst.exe run queen,f64ray --seconds 0.3 --quiet"
+          if ($LASTEXITCODE -ne 3) { throw "CST_TEST_CORRUPT expected exit 3, got $LASTEXITCODE" }

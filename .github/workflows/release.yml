@@ -1,0 +1,155 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v0.1.0-beta.1)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark GitHub Release as pre-release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-2025
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if (-not $tag) { throw "Release tag cannot be empty" }
+          $isPrerelease = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.prerelease }}" -eq "true"
+          } else {
+            $tag -match '-'
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$($isPrerelease.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Tag: $tag | Pre-release: $isPrerelease"
+
+      - name: Build Release (x64)
+        shell: pwsh
+        run: .\build.ps1 -Configuration Release
+
+      - name: Run module self-tests
+        shell: pwsh
+        run: |
+          .\build\selftest_crypto.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_crypto failed: $LASTEXITCODE" }
+          .\build\selftest_image.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_image failed: $LASTEXITCODE" }
+          .\build\selftest_memory.exe
+          if ($LASTEXITCODE -ne 0) { throw "selftest_memory failed: $LASTEXITCODE" }
+
+      - name: CLI smoke & reference verification
+        shell: pwsh
+        run: |
+          cmd /c "build\cst.exe list"
+          if ($LASTEXITCODE -ne 0) { throw "cst list failed: $LASTEXITCODE" }
+          cmd /c "build\cst.exe run queen,checkmate,aes,sha3,julia,mandel,sinjulia,f32ray,f64ray,photoworxx,zlib,memlat --seconds 0.5 --quiet"
+          if ($LASTEXITCODE -ne 0) { throw "cst verification run failed: $LASTEXITCODE" }
+
+      - name: Package portable Windows x64 archive
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = Join-Path $env:RUNNER_TEMP "CpuStressTest-$tag-win-x64"
+          $dist  = Join-Path $PWD "dist"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          if (Test-Path $dist)  { Remove-Item -Recurse -Force $dist }
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          $excludeDirs = @('lib', 'vs', 'debug', 'dbg')
+          $excludeExts = @('.pdb', '.iobj', '.ipdb', '.exp', '.lib', '.obj')
+
+          Get-ChildItem -Path "build" -Force | ForEach-Object {
+            if ($_.PSIsContainer) {
+              if ($excludeDirs -contains $_.Name -or $_.Name -like 'obj*') { return }
+              Copy-Item -Path $_.FullName -Destination (Join-Path $stage $_.Name) -Recurse -Force
+            } else {
+              if ($excludeExts -contains $_.Extension.ToLowerInvariant()) { return }
+              Copy-Item -Path $_.FullName -Destination (Join-Path $stage $_.Name) -Force
+            }
+          }
+
+          Copy-Item -Path "reference.txt", "calibration.txt", "README.md" -Destination $stage -Force
+
+          $zipName = "CpuStressTest-$tag-win-x64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path (Join-Path $stage "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii -NoNewline
+          "`n" | Out-File -FilePath (Join-Path $dist "SHA256SUMS.txt") -Encoding ascii -Append -NoNewline
+
+          Write-Host "Packaged $zipName ($([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB)"
+          Get-Content (Join-Path $dist "SHA256SUMS.txt")
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CpuStressTest-${{ steps.meta.outputs.tag }}-win-x64
+          path: dist/*
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $isPre = "${{ steps.meta.outputs.prerelease }}" -eq "true"
+          $zipPath = "dist\CpuStressTest-$tag-win-x64.zip"
+          $shaPath = "dist\SHA256SUMS.txt"
+
+          $notesFile = Join-Path $env:RUNNER_TEMP "release-notes.md"
+          $shaLine = (Get-Content $shaPath -Raw).Trim()
+          $bt = [char]96
+          $fence = "$bt$bt$bt"
+          $notesLines = @(
+            "## CpuStressTest $tag (Windows x64)",
+            "",
+            "> 自包含便携包（包含 WinUI 3 GUI 与 CLI 统一可执行文件 ${bt}cst.exe${bt}、模块自检工具 ${bt}selftest_*.exe${bt}、参考指纹 ${bt}reference.txt${bt} 与校准模板 ${bt}calibration.txt${bt}）。",
+            "",
+            "### 使用说明",
+            "- **图形界面**：解压后双击 ${bt}cst.exe${bt} 即可启动 WinUI 3 界面。",
+            "- **命令行**：在解压目录下执行 ${bt}cst.exe list${bt} 或 ${bt}cst.exe run all --mode sustained --minutes 20${bt}。",
+            "- **运行环境**：Windows 10/11 x64（支持 AVX2；具备 AVX-512 / VAES 时自动启用宽向量路径），需已安装 Microsoft Visual C++ Redistributable (x64)。",
+            "",
+            "### 校验和 (SHA-256)",
+            "${fence}text",
+            $shaLine,
+            $fence
+          )
+          ($notesLines -join "`n") | Out-File -FilePath $notesFile -Encoding utf8
+
+          $exists = $false
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          if ($exists) {
+            gh release upload $tag $zipPath $shaPath --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload failed: $LASTEXITCODE" }
+          } else {
+            $argsList = @('release', 'create', $tag, $zipPath, $shaPath, '--title', "CpuStressTest $tag", '--notes-file', $notesFile, '--generate-notes')
+            if ($isPre) { $argsList += '--prerelease' }
+            & gh @argsList
+            if ($LASTEXITCODE -ne 0) { throw "gh release create failed: $LASTEXITCODE" }
+          }

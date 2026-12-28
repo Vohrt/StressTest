@@ -1,5 +1,6 @@
 # Build outputs and intermediates
 build/
+dist/
 
 # Visual Studio
 .vs/
