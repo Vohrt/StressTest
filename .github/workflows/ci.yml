@@ -49,4 +49,6 @@ jobs:
           cmd /c "build\cst.exe run queen,checkmate,aes,sha3,julia,mandel,sinjulia,f32ray,f64ray,photoworxx,zlib,memlat --seconds 0.5 --quiet"
           if ($LASTEXITCODE -ne 0) { throw "cst verification run failed: $LASTEXITCODE" }
           cmd /c "set CST_TEST_CORRUPT=1&& build\cst.exe run queen,f64ray --seconds 0.3 --quiet"
-          if ($LASTEXITCODE -ne 3) { throw "CST_TEST_CORRUPT expected exit 3, got $LASTEXITCODE" }
+          $corruptCode = $LASTEXITCODE
+          if ($corruptCode -ne 3) { throw "CST_TEST_CORRUPT expected exit 3, got $corruptCode" }
+          exit 0
